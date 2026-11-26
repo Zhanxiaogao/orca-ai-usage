@@ -116,4 +116,34 @@ test('executeQuery computes delta, hourly buckets, project branch breakdown, hea
   assert.equal(spOut.trend.mode, 'line')
   assert.ok(spOut.breakdown[0].value > 0)
   assert.ok(spOut.breakdown[0].cwd?.includes('/orca/workspaces/'))
+
+  // Month preset + previous month same-span delta + current workspace isolation
+  const lastMonthEv = mkEv({
+    id: 'm-prev',
+    ts: new Date('2026-10-10T10:00:00+08:00').getTime(),
+    cwd: '/Users/demo/orca/workspaces/city/847-imei',
+    project: 'city',
+    branch: '847-imei',
+    input: 5000,
+    cached: 0,
+    output: 500
+  })
+  const curMonthEvs = [
+    lastMonthEv,
+    ...evs.map((e) => ({ ...e, cwd: `/Users/demo/orca/workspaces/${e.project}/${e.branch || 'main'}` }))
+  ]
+  const monthScoped = executeQuery(
+    curMonthEvs,
+    { range: 'month', onlyCurrentWorkspace: true, metric: 'tokens', groupBy: 'model', tab: 'session' },
+    DEFAULT_CONFIG,
+    undefined,
+    0,
+    now,
+    undefined,
+    now,
+    { path: '/Users/demo/orca/workspaces/city/847-imei', project: 'city', branch: '847-imei', label: 'city/847-imei' }
+  )
+  assert.equal(monthScoped.summary.requests, 1)
+  assert.equal(monthScoped.prevSummary.requests, 1)
+  assert.equal(monthScoped.activeWorkspace?.label, 'city/847-imei')
 })

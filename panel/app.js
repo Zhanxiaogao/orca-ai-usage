@@ -17,7 +17,9 @@
     range: 'today', from: null, to: null,
     sources: new Set(SOURCES.map(function (s) { return s.id })),
     models: new Set(),
+    onlyCurrentWs: false, activeWs: null, lastWsSig: '',
     metric: 'tokens', groupBy: 'model', tab: 'model', view: 'overview',
+    defaultView: 'overview', viewBooted: false, hashView: false,
     refreshSec: 60, currency: 'USD', usdToCny: 7.2, statusBar: 'both',
     contextWarnK: 400, contextDangerK: 500,
     enabled: new Set(SOURCES.map(function (s) { return s.id })),
@@ -142,6 +144,15 @@
 
     var end = Math.min(b, Date.now())
     $('#fsum').textContent = fmtDate(a) + ' ' + fmtTime(a) + ' – ' + fmtDate(end) + ' ' + fmtTime(end)
+
+    var wsBtn = $('#wsBtn')
+    var wsName = S.activeWs && S.activeWs.label ? S.activeWs.label : ''
+    wsBtn.classList.toggle('on', Boolean(S.onlyCurrentWs))
+    wsBtn.title = S.onlyCurrentWs
+      ? '正在跟随当前工作树' + (wsName ? '：' + wsName : '') + '（点击恢复全部工作区）'
+      : '点击仅统计当前聚焦的 Orca 工作树' + (wsName ? '（' + wsName + '）' : '')
+    wsBtn.innerHTML = I.ui('branch') +
+      '<span style="overflow:hidden;text-overflow:ellipsis">' + esc(S.onlyCurrentWs ? (wsName || '当前工作树') : '当前工作树') + '</span>'
 
     var n = S.models.size
     var firstM = n ? Array.from(S.models)[0] : ''
@@ -329,7 +340,7 @@
   function openCustom() {
     var a = S.data ? S.data.rangeStart : sod(Date.now())
     var b = S.data ? S.data.rangeEnd : Date.now()
-    var qs = [['本周', 'w0'], ['上周', 'w1'], ['本月', 'm0'], ['上月', 'm1'], ['近 90 天', 'd90']]
+    var qs = [['近 24h', 'h24'], ['本周', 'w0'], ['上周', 'w1'], ['上月', 'm1'], ['近 90 天', 'd90']]
     openPop(
       '<div class="chd"><b>自定义范围</b><span class="grow"></span><button class="ib" data-close>' + I.ui('close') + '</button></div>' +
       '<div style="display:flex;gap:6px;margin:8px 0"><input type="date" id="cf" value="' + isoDate(a) + '"><input type="date" id="ct" value="' + isoDate(Math.max(a, b - 1)) + '"></div>' +
@@ -370,7 +381,11 @@
     )
     var mq = $('#mq')
     if (mq) { mq.oninput = function (e) { renderModelList(e.target.value) }; mq.focus() }
-    req('usage.models', { range: S.range, from: S.from, to: S.to, sources: Array.from(S.sources), metric: S.metric }).then(function (out) {
+    req('usage.models', {
+      range: S.range, from: S.from, to: S.to,
+      sources: Array.from(S.sources), metric: S.metric,
+      onlyCurrentWorkspace: S.onlyCurrentWs
+    }).then(function (out) {
       S.modelOpts = (out && out.models) || []
       if ($('#ml')) renderModelList($('#mq') ? $('#mq').value : '')
     }).catch(function () { if ($('#ml')) renderModelList('') })
@@ -395,6 +410,9 @@
       '<div class="muted" style="margin-top:4px">首次启用按近 180 天扫描，之后按文件字节偏移增量读取</div></div>' +
       '<div class="dsec"><h4>货币</h4><div class="seg" id="curSeg"><button data-c="USD" class="' + (cfg.currency === 'USD' ? 'on' : '') + '">USD $</button><button data-c="CNY" class="' + (cfg.currency === 'CNY' ? 'on' : '') + '">CNY ¥</button></div>' +
       '<div class="srow" style="margin-top:6px"><span style="flex:1">汇率：1 USD =</span><input type="number" id="rateIn" value="' + cfg.usdToCny + '" step="0.01" style="width:86px"><span>CNY</span></div></div>' +
+      '<div class="dsec"><h4>默认展示视图</h4>' +
+      '<div class="seg" id="defViewSeg"><button data-dv="overview" class="' + ((cfg.defaultView || 'overview') === 'overview' ? 'on' : '') + '">概览</button><button data-dv="live" class="' + (cfg.defaultView === 'live' ? 'on' : '') + '">实时明细</button></div>' +
+      '<div class="muted" style="margin-top:4px">打开面板时的初始页面，在面板顶部切换「概览 / 实时明细」也会自动记住上次选择</div></div>' +
       '<div class="dsec"><h4>状态栏展示</h4><select id="sbSel">' +
       sbOpts.map(function (o) { return '<option value="' + o[0] + '" ' + (cfg.statusBar === o[0] ? 'selected' : '') + '>' + o[1] + '</option>' }).join('') +
       '</select>' +
@@ -451,6 +469,15 @@
     S.currency = cfg.currency || 'USD'
     S.usdToCny = Number(cfg.usdToCny || 7.2)
     S.statusBar = cfg.statusBar || 'both'
+    var nextDef = cfg.defaultView === 'live' ? 'live' : 'overview'
+    var defChanged = S.defaultView !== nextDef
+    S.defaultView = nextDef
+    if (!S.viewBooted) {
+      S.viewBooted = true
+      if (!S.hashView) S.view = nextDef
+    } else if (defChanged) {
+      S.view = nextDef
+    }
     S.refreshSec = cfg.refreshSec != null ? Number(cfg.refreshSec) : 60
     S.contextWarnK = Number(cfg.contextWarnK || 400)
     S.contextDangerK = Number(cfg.contextDangerK || 500)
@@ -489,10 +516,12 @@
     return req('usage.query', {
       range: S.range, from: S.from, to: S.to,
       sources: Array.from(S.sources), models: Array.from(S.models),
+      onlyCurrentWorkspace: S.onlyCurrentWs,
       metric: S.metric, groupBy: S.groupBy, tab: S.tab,
       liveLimit: S.liveLimit, liveOnlyAnom: S.liveOnlyAnom
     }).then(function (d) {
       S.data = d
+      S.activeWs = d.activeWorkspace || null
       S.updatedAt = d.updatedAt || Date.now()
       applyConfig(d.config)
       paint()
@@ -535,6 +564,9 @@
     if (t.closest('[data-close]')) return closePop()
     var qBtn = t.closest('[data-q]')
     if (qBtn) {
+      if (qBtn.dataset.q === 'h24') {
+        S.range = '24h'; closePop(); fetchAndRender(false); return toast('已切换到近 24 小时')
+      }
       var r = U.quickRange(qBtn.dataset.q)
       $('#cf').value = isoDate(r[0]); $('#ct').value = isoDate(r[1]); return
     }
@@ -587,6 +619,8 @@
     }
     var cBtn = t.closest('[data-c]')
     if (cBtn) return updateConfig({ currency: cBtn.dataset.c })
+    var dvBtn = t.closest('[data-dv]')
+    if (dvBtn) return updateConfig({ defaultView: dvBtn.dataset.dv })
     if (t.id === 'syncP') {
       t.disabled = true; t.textContent = '同步中…'
       req('usage.prices.sync', {}).then(function (res) {
@@ -635,6 +669,17 @@
     if (b.dataset.r === 'custom') return U.openCustom()
     closePop(); S.range = b.dataset.r; fetchAndRender(false)
   }
+  $('#wsBtn').onclick = function () {
+    if (!S.onlyCurrentWs && !S.activeWs) {
+      return toast('当前未聚焦任何 Orca 工作树')
+    }
+    S.onlyCurrentWs = !S.onlyCurrentWs
+    closePop()
+    fetchAndRender(false).then(function () {
+      var lbl = S.activeWs && S.activeWs.label ? S.activeWs.label : '当前工作树'
+      toast(S.onlyCurrentWs ? '仅看当前工作树：' + lbl : '已恢复显示全部工作区')
+    })
+  }
   $('#modelBtn').onclick = function () { pop.classList.contains('open') && $('#ml') ? closePop() : U.openModels() }
   $('#chips').onclick = function (e) {
     var b = e.target.closest('.chip'); if (!b || b.classList.contains('dis')) return
@@ -650,7 +695,19 @@
   $('#metricSeg').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.metric = b.dataset.m; fetchAndRender(false) } }
   $('#groupSeg').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.groupBy = b.dataset.g; fetchAndRender(false) } }
   $('#tabs').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.tab = b.dataset.t; fetchAndRender(false) } }
-  $('#viewTabs').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.view = b.dataset.v; closePop(); U.paint() } }
+  $('#viewTabs').onclick = function (e) {
+    var b = e.target.closest('button'); if (!b) return
+    var nextV = b.dataset.v === 'live' ? 'live' : 'overview'
+    S.view = nextV
+    closePop()
+    U.paint()
+    if (S.defaultView !== nextV) {
+      S.defaultView = nextV
+      req('usage.config.set', { defaultView: nextV }).then(function (snap) {
+        if (snap && drawer.classList.contains('open')) U.renderSettingsHtml(snap)
+      }).catch(function () {})
+    }
+  }
   $('#vLive').onclick = function (e) {
     var t = e.target.closest('#liveErr') || e.target
     if (t.id === 'liveErr') { S.liveOnlyAnom = !S.liveOnlyAnom; S.liveLimit = 60; return fetchAndRender(false) }
@@ -736,7 +793,8 @@
   $('#csv').onclick = function () {
     req('usage.export', {
       range: S.range, from: S.from, to: S.to,
-      sources: Array.from(S.sources), models: Array.from(S.models)
+      sources: Array.from(S.sources), models: Array.from(S.models),
+      onlyCurrentWorkspace: S.onlyCurrentWs
     }).then(function (out) {
       if (api && api.files && api.files.saveAs) {
         return api.files.saveAs({ suggestedName: out.filename, mimeType: 'text/csv;charset=utf-8', data: out.csv })
@@ -762,10 +820,20 @@
     api.on('theme', function (th) {
       if (th && th.colorScheme) document.documentElement.classList.toggle('dark', th.colorScheme === 'dark')
     })
+    try {
+      api.on('workspace.changed', function (ev) {
+        var ctx = ev && ev.context
+        var sig = ctx ? (ctx.workspaceId || '') + '::' + (ctx.branch || '') + '::' + (ctx.displayName || '') : 'none'
+        if (sig === S.lastWsSig) return
+        var hadPrev = Boolean(S.lastWsSig)
+        S.lastWsSig = sig
+        if (hadPrev) fetchAndRender(false)
+      })
+    } catch (_e) {}
   }
 
   var h = location.hash.slice(1).split(',')
-  if (h[0] === 'live') S.view = 'live'
+  if (h[0] === 'live') { S.view = 'live'; S.hashView = true }
   if (h.indexOf('wide') >= 0) { S.forceWide = true; $('#side').classList.add('wide') }
 
   setInterval(function () {

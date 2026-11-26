@@ -46,6 +46,12 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
 
   const host = mockHost({
     results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-plugin-usage',
+        branch: 'main',
+        displayName: 'plugin-usage',
+        terminals: []
+      },
       'workspace.list': {
         workspaces: [
           {
@@ -73,9 +79,16 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     const ref1 = await worker.request('usage.refresh')
     assert.equal(ref1.added, 1)
 
-    const q1 = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'model' })
+    const q1 = await worker.request('usage.query', {
+      range: 'month',
+      onlyCurrentWorkspace: true,
+      metric: 'tokens',
+      groupBy: 'source',
+      tab: 'model'
+    })
     assert.equal(q1.summary.requests, 1)
     assert.equal(q1.summary.tokens, 5200)
+    assert.equal(q1.activeWorkspace?.label, 'plugin-usage')
 
     fs.appendFileSync(
       logFile,
@@ -99,8 +112,14 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     const ref2 = await worker.request('usage.refresh')
     assert.equal(ref2.added, 1)
 
-    const snap = await worker.request('usage.config.set', { currency: 'CNY', usdToCny: 7.3, statusBar: 'both' })
+    const snap = await worker.request('usage.config.set', {
+      currency: 'CNY',
+      usdToCny: 7.3,
+      statusBar: 'both',
+      defaultView: 'live'
+    })
     assert.equal(snap.config.currency, 'CNY')
+    assert.equal(snap.config.defaultView, 'live')
 
     const csvOut = await worker.request('usage.export', { range: 'today' })
     assert.equal(csvOut.count, 2)

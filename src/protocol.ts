@@ -1,10 +1,11 @@
 export type SourceId = 'claude' | 'codex' | 'antigravity' | 'gemini'
-export type RangePreset = 'today' | 'yesterday' | '24h' | '7d' | '30d' | 'custom'
+export type RangePreset = 'today' | 'yesterday' | '24h' | '7d' | 'month' | '30d' | 'custom'
 export type MetricKind = 'tokens' | 'cost' | 'requests' | 'speed'
 export type TrendGroupBy = 'source' | 'model'
 export type BreakdownTab = 'model' | 'source' | 'project' | 'session'
 export type CurrencyCode = 'USD' | 'CNY'
 export type StatusBarMode = 'both' | 'tokens' | 'cost' | 'hide'
+export type DefaultViewMode = 'overview' | 'live'
 
 export const ALL_SOURCES: readonly SourceId[] = ['claude', 'codex', 'antigravity', 'gemini']
 
@@ -47,6 +48,7 @@ export type UsageConfig = {
   currency: CurrencyCode
   usdToCny: number
   statusBar: StatusBarMode
+  defaultView: DefaultViewMode
   refreshSec: number
   contextWarnK: number
   contextDangerK: number
@@ -58,10 +60,18 @@ export const DEFAULT_CONFIG: UsageConfig = {
   currency: 'USD',
   usdToCny: 7.2,
   statusBar: 'both',
+  defaultView: 'overview',
   refreshSec: 60,
   contextWarnK: 400,
   contextDangerK: 500,
   customPrices: {}
+}
+
+export type WorkspaceScope = {
+  path?: string
+  project?: string
+  branch?: string
+  label: string
 }
 
 export type UsageQueryInput = {
@@ -70,6 +80,7 @@ export type UsageQueryInput = {
   to?: number
   sources?: SourceId[]
   models?: string[]
+  onlyCurrentWorkspace?: boolean
   metric: MetricKind
   groupBy: TrendGroupBy
   tab: BreakdownTab
@@ -157,6 +168,7 @@ export type UsageQueryOutput = {
   breakdown: BreakdownItem[]
   heatmap: HeatmapData
   live: { total: number; anomCount: number; rows: LiveItem[]; hasMore: boolean }
+  activeWorkspace: WorkspaceScope | null
   config: UsageConfig
   pricesSyncedAt: number
 }
@@ -187,12 +199,26 @@ declare module 'orca' {
   interface PluginRequests {
     'usage.query': { input: Partial<UsageQueryInput>; output: UsageQueryOutput }
     'usage.models': {
-      input: { range?: RangePreset; from?: number; to?: number; sources?: SourceId[]; metric?: MetricKind }
+      input: {
+        range?: RangePreset
+        from?: number
+        to?: number
+        sources?: SourceId[]
+        metric?: MetricKind
+        onlyCurrentWorkspace?: boolean
+      }
       output: { models: ModelOption[] }
     }
     'usage.refresh': { input?: Record<string, never>; output: { added: number; updatedAt: number } }
     'usage.export': {
-      input: { range?: RangePreset; from?: number; to?: number; sources?: SourceId[]; models?: string[] }
+      input: {
+        range?: RangePreset
+        from?: number
+        to?: number
+        sources?: SourceId[]
+        models?: string[]
+        onlyCurrentWorkspace?: boolean
+      }
       output: { csv: string; filename: string; count: number }
     }
     'usage.config.get': { input?: Record<string, never>; output: ConfigSnapshot }

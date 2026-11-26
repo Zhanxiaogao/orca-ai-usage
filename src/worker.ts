@@ -9,7 +9,8 @@ import {
   ALL_SOURCES,
   type ConfigSnapshot,
   type SourceId,
-  type UsageConfig
+  type UsageConfig,
+  type WorkspaceScope
 } from './protocol.ts'
 import {
   buildCsv,
@@ -74,11 +75,19 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       const raw = await orca.settings.get()
       const prevW = store.config.contextWarnK
       const prevD = store.config.contextDangerK
+      const prevV = store.config.defaultView
       const w = Number(raw?.contextWarnK)
       const d = Number(raw?.contextDangerK)
       if (Number.isFinite(w) && w > 0) store.config.contextWarnK = w
       if (Number.isFinite(d) && d > 0) store.config.contextDangerK = Math.max(store.config.contextWarnK, d)
-      return store.config.contextWarnK !== prevW || store.config.contextDangerK !== prevD
+      if (raw?.defaultView === 'live' || raw?.defaultView === 'overview') {
+        store.config.defaultView = raw.defaultView
+      }
+      return (
+        store.config.contextWarnK !== prevW ||
+        store.config.contextDangerK !== prevD ||
+        store.config.defaultView !== prevV
+      )
     } catch {
       return false
     }
@@ -287,8 +296,40 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     }
   }
 
+  const resolveFocusedWorkspace = async (): Promise<WorkspaceScope | null> => {
+    if (!orca.host.has('workspace.readContext')) return null
+    try {
+      const ctx = await orca.host.call('workspace.readContext')
+      if (!ctx) return null
+      let matchedPath: string | undefined
+      let matchedProj: string | undefined
+      let matchedBranch: string | undefined = ctx.branch || undefined
+      if (orca.host.has('workspace.list')) {
+        const { workspaces } = await orca.host.call('workspace.list')
+        const found =
+          (ctx.workspaceId ? workspaces.find((w) => w.id === ctx.workspaceId) : undefined) ||
+          workspaces.find((w) => w.name === ctx.displayName && (w.branch || '') === (ctx.branch || ''))
+        if (found) {
+          matchedPath = found.path
+          const clean = found.path.replace(/\\/g, '/').replace(/\/+$/, '')
+          matchedProj = found.project || path.posix.basename(clean) || found.name
+          matchedBranch = found.branch || matchedBranch
+        }
+      }
+      const proj = matchedProj || ctx.displayName
+      const label =
+        proj && matchedBranch && matchedBranch !== 'main' && matchedBranch !== 'master' && matchedBranch !== proj
+          ? `${proj}/${matchedBranch}`
+          : proj || ctx.displayName
+      return { path: matchedPath, project: proj, branch: matchedBranch, label }
+    } catch {
+      return null
+    }
+  }
+
   orca.panels.handle('usage.query', async (input) => {
     await ready
+    const wsScope = await resolveFocusedWorkspace()
     const out = executeQuery(
       store.events(),
       input || {},
@@ -296,7 +337,9 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       store.syncedPrices,
       store.pricesSyncedAt,
       store.updatedAt,
-      (id) => store.hasNew(id)
+      (id) => store.hasNew(id),
+      Date.now(),
+      wsScope
     )
     store.clearNewMarks()
     return cleanJson(out)
@@ -304,14 +347,18 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
 
   orca.panels.handle('usage.models', async (input) => {
     await ready
-    return cleanJson({ models: listModelOptions(store.events(), input || {}, store.config, store.syncedPrices) })
+    const wsScope = input?.onlyCurrentWorkspace ? await resolveFocusedWorkspace() : null
+    return cleanJson({
+      models: listModelOptions(store.events(), input || {}, store.config, store.syncedPrices, Date.now(), wsScope)
+    })
   })
 
   orca.panels.handle('usage.refresh', async () => runScan(true, false))
 
   orca.panels.handle('usage.export', async (input) => {
     await ready
-    return cleanJson(buildCsv(store.events(), input || {}, store.config, store.syncedPrices))
+    const wsScope = input?.onlyCurrentWorkspace ? await resolveFocusedWorkspace() : null
+    return cleanJson(buildCsv(store.events(), input || {}, store.config, store.syncedPrices, Date.now(), wsScope))
   })
 
   orca.panels.handle('usage.config.get', async () => {
@@ -327,21 +374,29 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       : store.config.enabledSources
     const nextWarnK = Math.max(10, Number(patch?.contextWarnK ?? store.config.contextWarnK) || 400)
     const nextDangerK = Math.max(nextWarnK, Number(patch?.contextDangerK ?? store.config.contextDangerK) || 500)
+    const nextView =
+      patch?.defaultView === 'live' || patch?.defaultView === 'overview'
+        ? patch.defaultView
+        : store.config.defaultView || 'overview'
     store.config = {
       ...store.config,
       ...patch,
       enabledSources: nextEnabled.length ? nextEnabled : store.config.enabledSources,
       usdToCny: Number(patch?.usdToCny || store.config.usdToCny) || 7.2,
+      defaultView: nextView,
       refreshSec: patch?.refreshSec != null ? Math.max(0, Number(patch.refreshSec)) : store.config.refreshSec,
       contextWarnK: nextWarnK,
       contextDangerK: nextDangerK,
       customPrices: patch?.customPrices ? { ...patch.customPrices } : store.config.customPrices
     }
-    if (patch?.contextWarnK != null || patch?.contextDangerK != null) {
+    if (patch?.contextWarnK != null || patch?.contextDangerK != null || patch?.defaultView != null) {
       syncingSettings = true
       try {
-        await orca.settings.set('contextWarnK', nextWarnK)
-        await orca.settings.set('contextDangerK', nextDangerK)
+        if (patch?.defaultView != null) await orca.settings.set('defaultView', nextView)
+        if (patch?.contextWarnK != null || patch?.contextDangerK != null) {
+          await orca.settings.set('contextWarnK', nextWarnK)
+          await orca.settings.set('contextDangerK', nextDangerK)
+        }
       } catch {
         // Ignore when settings:own is not granted yet
       } finally {

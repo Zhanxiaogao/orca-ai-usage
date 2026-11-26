@@ -17,7 +17,8 @@ import {
   type UsageConfig,
   type UsageEvent,
   type UsageQueryInput,
-  type UsageQueryOutput
+  type UsageQueryOutput,
+  type WorkspaceScope
 } from './protocol.ts'
 
 export const HOUR_MS = 3_600_000
@@ -53,6 +54,10 @@ export function resolveRange(
     case 'yesterday': return [t0 - DAY_MS, t0]
     case '24h': return [now - DAY_MS, now]
     case '7d': return [t0 - 6 * DAY_MS, now]
+    case 'month': {
+      const d = new Date(t0)
+      return [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), now]
+    }
     case '30d': return [t0 - 29 * DAY_MS, now]
     default: {
       const a = from ?? t0
@@ -180,6 +185,20 @@ export function filterEvents(
   )
 }
 
+function normWsPath(p?: string): string {
+  return (p || '').replace(/^file:\/\//, '').replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+export function matchesWorkspace(ev: UsageEvent, ws: WorkspaceScope): boolean {
+  const wp = normWsPath(ws.path)
+  const ec = normWsPath(ev.cwd)
+  if (wp && ec) return ec === wp || ec.startsWith(`${wp}/`)
+  if (ws.project && ev.project === ws.project) {
+    return !ws.branch || !ev.branch || ev.branch === ws.branch
+  }
+  return false
+}
+
 export function executeQuery(
   events: UsageEvent[],
   rawInput: Partial<UsageQueryInput>,
@@ -188,7 +207,8 @@ export function executeQuery(
   pricesSyncedAt = 0,
   updatedAt = Date.now(),
   hasNewFn?: (id: string) => boolean,
-  now = Date.now()
+  now = Date.now(),
+  wsScope: WorkspaceScope | null = null
 ): UsageQueryOutput {
   const range = rawInput.range || 'today'
   const metric = rawInput.metric || 'tokens'
@@ -196,6 +216,17 @@ export function executeQuery(
   const tab = rawInput.tab || 'model'
   const [a, b] = resolveRange(range, rawInput.from, rawInput.to, now)
   const span = periodSpan(range, a, b)
+  let prevA = a - span
+  let prevB = b - span
+  if (range === 'month') {
+    const d = new Date(a)
+    prevA = new Date(d.getFullYear(), d.getMonth() - 1, 1).getTime()
+    prevB = Math.min(a, prevA + (b - a))
+  }
+
+  const scoped = rawInput.onlyCurrentWorkspace && wsScope
+    ? events.filter((e) => matchesWorkspace(e, wsScope))
+    : events
 
   const enabled = new Set<SourceId>(config.enabledSources)
   const selSrc = new Set<SourceId>(
@@ -203,14 +234,14 @@ export function executeQuery(
   )
   const selMod = new Set<string>(rawInput.models || [])
 
-  const curList = filterEvents(events, a, b, enabled, selSrc, selMod)
-  const prevList = filterEvents(events, a - span, b - span, enabled, selSrc, selMod)
+  const curList = filterEvents(scoped, a, b, enabled, selSrc, selMod)
+  const prevList = filterEvents(scoped, prevA, prevB, enabled, selSrc, selMod)
   const summary = summarize(curList, config.customPrices, syncedCatalog)
   const prevSummary = summarize(prevList, config.customPrices, syncedCatalog)
   const speed = computeSpeedStats(curList)
   const trend = buildTrend(curList, a, b, groupBy, metric, config.customPrices, syncedCatalog)
   const breakdown = buildBreakdown(curList, tab, metric, config.customPrices, syncedCatalog)
-  const heatmap = buildHeatmap(events, enabled, selSrc, selMod, metric, config.customPrices, syncedCatalog, now)
+  const heatmap = buildHeatmap(scoped, enabled, selSrc, selMod, metric, config.customPrices, syncedCatalog, now)
 
   const liveAll: LiveItem[] = curList
     .slice()
@@ -248,6 +279,7 @@ export function executeQuery(
       rows: filteredLive.slice(0, limit),
       hasMore: filteredLive.length > limit
     },
+    activeWorkspace: wsScope,
     config,
     pricesSyncedAt
   }
@@ -255,11 +287,22 @@ export function executeQuery(
 
 export function listModelOptions(
   events: UsageEvent[],
-  input: { range?: RangePreset; from?: number; to?: number; sources?: SourceId[]; metric?: MetricKind },
+  input: {
+    range?: RangePreset
+    from?: number
+    to?: number
+    sources?: SourceId[]
+    metric?: MetricKind
+    onlyCurrentWorkspace?: boolean
+  },
   config: UsageConfig,
   syncedCatalog?: PriceCatalog,
-  now = Date.now()
+  now = Date.now(),
+  wsScope: WorkspaceScope | null = null
 ): ModelOption[] {
+  const scoped = input.onlyCurrentWorkspace && wsScope
+    ? events.filter((e) => matchesWorkspace(e, wsScope))
+    : events
   const range = input.range || 'today'
   const metric = input.metric || 'tokens'
   const [a, b] = resolveRange(range, input.from, input.to, now)
@@ -271,7 +314,7 @@ export function listModelOptions(
   const inRangeVal = new Map<string, number>()
   const inRangeSpeeds = new Map<string, number[]>()
   const modelSources = new Map<string, Set<SourceId>>()
-  for (const e of events) {
+  for (const e of scoped) {
     if (!enabled.has(e.source) || !selSrc.has(e.source)) continue
     let s = modelSources.get(e.model)
     if (!s) {
@@ -313,18 +356,29 @@ function csvCell(v: string | number): string {
 
 export function buildCsv(
   events: UsageEvent[],
-  input: { range?: RangePreset; from?: number; to?: number; sources?: SourceId[]; models?: string[] },
+  input: {
+    range?: RangePreset
+    from?: number
+    to?: number
+    sources?: SourceId[]
+    models?: string[]
+    onlyCurrentWorkspace?: boolean
+  },
   config: UsageConfig,
   syncedCatalog?: PriceCatalog,
-  now = Date.now()
+  now = Date.now(),
+  wsScope: WorkspaceScope | null = null
 ): { csv: string; filename: string; count: number } {
+  const scoped = input.onlyCurrentWorkspace && wsScope
+    ? events.filter((e) => matchesWorkspace(e, wsScope))
+    : events
   const [a, b] = resolveRange(input.range || 'today', input.from, input.to, now)
   const enabled = new Set<SourceId>(config.enabledSources)
   const selSrc = new Set<SourceId>(
     input.sources && input.sources.length ? input.sources.filter((s) => enabled.has(s)) : config.enabledSources
   )
   const selMod = new Set<string>(input.models || [])
-  const rows = filterEvents(events, a, b, enabled, selSrc, selMod)
+  const rows = filterEvents(scoped, a, b, enabled, selSrc, selMod)
   const header = 'time,source,model,project,branch,session,input,cached_input,cache_write,output,reasoning,cost_usd,status'
   const lines = rows.map((e) => {
     const { cost } = calcEventCost(e, config.customPrices, syncedCatalog)
