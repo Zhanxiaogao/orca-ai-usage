@@ -163,9 +163,7 @@
 
   function renderOverview(d) {
     var s = d.summary, p = d.prevSummary, sp = d.speed
-    var over200kN = ((d.live && d.live.rows) || []).filter(function (r) {
-      return (r.input + r.cached + r.cacheWrite) > 200000
-    }).length
+    var over200kN = Number(s.over200k || 0)
     var costSub = '缓存省 ' + fmtCost(s.saved) +
       (s.unpriced ? ' · ' + s.unpriced + ' 未定价' : '') +
       (over200kN ? ' · ' + over200kN + ' >200k' : '')

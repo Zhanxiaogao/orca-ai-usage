@@ -70,8 +70,8 @@ test('calcEventSpeed and detectAnomalies handle short streaming window and 4 ano
   assert.equal(calcEventSpeed(burst), 100)
 
   const errEv = mkEv({ id: 'a1', ts: 1000, status: '429 限流', durMs: 125_000, input: 150_000, cached: 60_000 })
-  const anoms = detectAnomalies(errEv, 0.8)
-  assert.deepEqual(anoms, ['429 限流', '高费用', '超慢', '>200k 高价档'])
+  assert.deepEqual(detectAnomalies(errEv, 0.8, true), ['429 限流', '高费用', '超慢', '>200k 高价档'])
+  assert.deepEqual(detectAnomalies(errEv, 0.8, false), ['429 限流', '高费用', '超慢'])
 })
 
 test('executeQuery computes delta, hourly buckets, project branch breakdown, heatmap, models, and CSV', () => {

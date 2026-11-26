@@ -98,7 +98,7 @@ export function summarize(
 ): SummaryStats {
   const s: SummaryStats = {
     tokens: 0, cost: 0, requests: list.length, sessions: 0,
-    input: 0, cached: 0, cacheWrite: 0, output: 0, unpriced: 0, saved: 0, hitRate: 0
+    input: 0, cached: 0, cacheWrite: 0, output: 0, unpriced: 0, over200k: 0, saved: 0, hitRate: 0
   }
   const sessSet = new Set<string>()
   for (const e of list) {
@@ -108,9 +108,12 @@ export function summarize(
     s.cacheWrite += e.cacheWrite
     s.output += e.output
     sessSet.add(`${e.source}:${e.session}`)
-    const { cost, saved } = calcEventCost(e, customPrices, syncedCatalog)
+    const { cost, saved, price } = calcEventCost(e, customPrices, syncedCatalog)
     if (cost === null) s.unpriced++
     else s.cost += cost
+    if (e.status === 'ok' && price?.over200k && e.input + e.cached + e.cacheWrite > 200_000) {
+      s.over200k++
+    }
     s.saved += saved
   }
   s.sessions = sessSet.size
@@ -143,12 +146,12 @@ export function computeSpeedStats(list: UsageEvent[]): SpeedStats {
   }
 }
 
-export function detectAnomalies(e: UsageEvent, cost: number | null): string[] {
+export function detectAnomalies(e: UsageEvent, cost: number | null, hasOver200kTier = false): string[] {
   const out: string[] = []
   if (e.status !== 'ok') out.push(e.status)
   if (cost !== null && cost > 0.5) out.push('高费用')
   if ((e.durMs ?? 0) >= 120_000) out.push('超慢')
-  if (e.input + e.cached + e.cacheWrite > 200_000) out.push('>200k 高价档')
+  if (hasOver200kTier && e.input + e.cached + e.cacheWrite > 200_000) out.push('>200k 高价档')
   return out
 }
 
@@ -256,7 +259,7 @@ export function executeQuery(
         priceInfo: price,
         speed: calcEventSpeed(e),
         hitRate,
-        anomalies: detectAnomalies(e, cost)
+        anomalies: detectAnomalies(e, cost, Boolean(price?.over200k))
       }
     })
   const anomCount = liveAll.filter((r) => r.anomalies.length > 0).length

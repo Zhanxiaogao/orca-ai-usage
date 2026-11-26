@@ -98,6 +98,7 @@ export type SummaryStats = {
   cacheWrite: number
   output: number
   unpriced: number
+  over200k: number
   saved: number
   hitRate: number
 }
