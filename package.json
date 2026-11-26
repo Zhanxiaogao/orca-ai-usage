@@ -1,0 +1,9 @@
+{
+  "name": "orca-plugin-ai-usage",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "manifestVersion": 2,
+  "id": "ai-usage",
+  "name": "AI 用量",
+  "version": "0.1.0",
+  "execution": "trusted-worker",
+  "description": "统计本机 Claude Code、Codex、Antigravity 与 Gemini CLI 的 Token 用量、估算费用与生成速度。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "ai-usage",
+        "title": "AI 用量",
+        "icon": "bar-chart-3",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "ai-usage.openPanel",
+        "title": "打开 AI 用量统计面板"
+      }
+    ],
+    "settings": [
+      {
+        "key": "contextWarnK",
+        "title": "活跃会话上下文预警阈值 (k)",
+        "description": "近 15 分钟活跃会话单轮上下文达到该值（单位 k tokens）时，在状态栏显示黄色预警。",
+        "type": "number",
+        "default": 400
+      },
+      {
+        "key": "contextDangerK",
+        "title": "活跃会话上下文高危阈值 (k)",
+        "description": "近 15 分钟活跃会话单轮上下文达到该值（单位 k tokens）时，在状态栏显示红色高危预警。",
+        "type": "number",
+        "default": 500
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "today",
+        "text": "0 · $0.00",
+        "icon": "zap",
+        "tooltip": "AI 用量：今日 Tokens 与估算费用",
+        "command": "ai-usage.openPanel"
+      },
+      {
+        "id": "context-alert",
+        "text": "ctx 0k",
+        "icon": "warning",
+        "tooltip": "活跃会话上下文水位预警",
+        "command": "ai-usage.openPanel"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

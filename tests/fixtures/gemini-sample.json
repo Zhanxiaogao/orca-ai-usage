@@ -1,0 +1,16 @@
+{
+  "sessionId": "1738908d-b421-4e79-b622-bc2c464e3287",
+  "projectHash": "44dbb926ab8d74a8dde725d43eccb9287dc149efe1f9a87f4e845d152985a246",
+  "startTime": "2026-01-22T09:08:05.488Z",
+  "lastUpdated": "2026-01-22T09:08:15.711Z",
+  "messages": [
+    { "id": "m1", "type": "user", "timestamp": "2026-01-22T09:08:05.488Z" },
+    {
+      "id": "m2",
+      "type": "gemini",
+      "timestamp": "2026-01-22T09:08:15.711Z",
+      "model": "gemini-3.1-pro-preview",
+      "tokens": { "input": 15945, "output": 24, "cached": 12162, "thoughts": 104, "tool": 0, "total": 16073 }
+    }
+  ]
+}

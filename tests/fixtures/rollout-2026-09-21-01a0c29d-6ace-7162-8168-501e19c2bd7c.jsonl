@@ -1,0 +1,5 @@
+{"timestamp":"2026-09-21T06:20:00.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"01a0c29d-6ace-7162-8168-501e19c2bd7c","cwd":"/Users/demo/orca/projects/plugin-usage"}}
+{"timestamp":"2026-09-21T06:20:01.000Z","ordinal":1,"type":"turn_context","payload":{"cwd":"/Users/demo/orca/projects/plugin-usage","model":"pro20/gpt-6-astra"}}
+{"timestamp":"2026-09-21T06:20:03.500Z","ordinal":2,"type":"response_item","payload":{"type":"reasoning","id":"rs_01"}}
+{"timestamp":"2026-09-21T06:20:10.327Z","ordinal":3,"type":"token_usage_record","payload":{"response_id":"resp_01","usage":{"input_tokens":20742,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":185,"reasoning_output_tokens":40,"total_tokens":20927},"thread_token_usage":{"total_tokens":20927}}}
+{"timestamp":"2026-09-21T06:20:10.470Z","ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20742,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":185,"reasoning_output_tokens":40,"total_tokens":20927},"total_token_usage":{"total_tokens":20927}}}}
