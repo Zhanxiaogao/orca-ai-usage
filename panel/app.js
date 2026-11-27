@@ -117,6 +117,30 @@
     return ['of', '官方 · ' + priceInfo.provider]
   }
 
+  var PRESET_REF = [[0, '手动'], [10, '10s'], [30, '30s'], [60, '1m'], [300, '5m'], [900, '15m']]
+  function fmtRefLabel(sec) {
+    sec = Number(sec || 0)
+    if (sec <= 0) return '手动'
+    if (sec >= 3600 && sec % 3600 === 0) return (sec / 3600) + 'h'
+    if (sec >= 60 && sec % 60 === 0) return (sec / 60) + 'm'
+    return sec + 's'
+  }
+  function syncRefSelect() {
+    var sel = $('#refSel')
+    if (!sel) return
+    var cur = Number(S.refreshSec || 0)
+    var hasPreset = PRESET_REF.some(function (p) { return p[0] === cur })
+    var opts = PRESET_REF.slice()
+    if (!hasPreset && cur > 0) {
+      opts.push([cur, fmtRefLabel(cur)])
+      opts.sort(function (a, b) { return a[0] - b[0] })
+    }
+    sel.innerHTML = opts.map(function (o) {
+      return '<option value="' + o[0] + '">' + o[1] + '</option>'
+    }).join('') + '<option value="custom">自定义…</option>'
+    sel.value = String(cur)
+  }
+
   function renderHeader(a, b) {
     var setOn = function (sel, attr, val) {
       document.querySelectorAll(sel + ' button').forEach(function (el) {
@@ -130,7 +154,7 @@
     document.querySelectorAll('#viewTabs button').forEach(function (el) {
       el.classList.toggle('on', el.dataset.v === S.view)
     })
-    $('#refSel').value = String(S.refreshSec)
+    syncRefSelect()
 
     var liveSrcs = SOURCES.filter(function (s) { return S.enabled.has(s.id) })
     var allSelected = liveSrcs.length > 0 && liveSrcs.every(function (s) { return S.sources.has(s.id) })
@@ -190,6 +214,8 @@
   }
 
   U.priceTagOf = priceTagOf
+  U.fmtRefLabel = fmtRefLabel
+  U.syncRefSelect = syncRefSelect
   U.renderHeader = renderHeader
   U.renderOverview = renderOverview
 })()
@@ -348,7 +374,30 @@
     )
   }
 
-  U.closePop = closePop; U.openPop = openPop; U.openDetail = openDetail; U.quickRange = quickRange; U.openCustom = openCustom; U.pop = pop; U.drawer = drawer
+  function openCustomRefresh() {
+    var cur = Number(S.refreshSec || 0)
+    var isMin = cur >= 60 && cur % 60 === 0
+    var initVal = cur > 0 ? (isMin ? cur / 60 : cur) : 45
+    openPop(
+      '<div class="chd"><b>自定义自动刷新间隔</b><span class="grow"></span><button class="ib" data-close>' + I.ui('close') + '</button></div>' +
+      '<div style="display:flex;gap:6px;align-items:center;margin:8px 0">' +
+      '<input type="number" id="rfVal" min="0" max="86400" step="1" value="' + initVal + '" style="flex:1">' +
+      '<select id="rfUnit" style="width:96px;border:1px solid var(--bd);border-radius:7px;padding:5px 8px;background:var(--well);color:var(--fg)">' +
+      '<option value="1" ' + (!isMin ? 'selected' : '') + '>秒 (s)</option>' +
+      '<option value="60" ' + (isMin ? 'selected' : '') + '>分钟 (m)</option></select></div>' +
+      '<div class="muted">最小 5 秒（输入 0 关闭自动刷新），设置会自动保存</div>' +
+      '<div style="display:flex;justify-content:flex-end;gap:6px;margin-top:10px"><button class="btn" data-close>取消</button><button class="btn pri" id="rfSave">保存</button></div>',
+      48
+    )
+    var inp = $('#rfVal')
+    if (inp) {
+      inp.focus()
+      inp.select()
+      inp.onkeydown = function (ev) { if (ev.key === 'Enter') $('#rfSave').click() }
+    }
+  }
+
+  U.closePop = closePop; U.openPop = openPop; U.openDetail = openDetail; U.quickRange = quickRange; U.openCustom = openCustom; U.openCustomRefresh = openCustomRefresh; U.pop = pop; U.drawer = drawer
 })()
 
 ;(function () {
@@ -410,7 +459,9 @@
       '<div class="srow" style="margin-top:6px"><span style="flex:1">汇率：1 USD =</span><input type="number" id="rateIn" value="' + cfg.usdToCny + '" step="0.01" style="width:86px"><span>CNY</span></div></div>' +
       '<div class="dsec"><h4>默认展示视图</h4>' +
       '<div class="seg" id="defViewSeg"><button data-dv="overview" class="' + ((cfg.defaultView || 'overview') === 'overview' ? 'on' : '') + '">概览</button><button data-dv="live" class="' + (cfg.defaultView === 'live' ? 'on' : '') + '">实时明细</button></div>' +
-      '<div class="muted" style="margin-top:4px">打开面板时的初始页面，在面板顶部切换「概览 / 实时明细」也会自动记住上次选择</div></div>' +
+      '<div class="muted" style="margin-top:4px">打开面板时的初始页面，在面板顶部切换「概览 / 实时明细」也会自动记住上次选择</div>' +
+      '<div class="srow" style="margin-top:8px"><span style="flex:1">自动刷新间隔（秒，0 为手动）</span>' +
+      '<input type="number" id="refCustomIn" value="' + (cfg.refreshSec != null ? cfg.refreshSec : 60) + '" min="0" max="86400" step="5" style="width:86px"></div></div>' +
       '<div class="dsec"><h4>状态栏展示</h4><select id="sbSel">' +
       sbOpts.map(function (o) { return '<option value="' + o[0] + '" ' + (cfg.statusBar === o[0] ? 'selected' : '') + '>' + o[1] + '</option>' }).join('') +
       '</select>' +
@@ -568,6 +619,17 @@
       var r = U.quickRange(qBtn.dataset.q)
       $('#cf').value = isoDate(r[0]); $('#ct').value = isoDate(r[1]); return
     }
+    if (t.id === 'rfSave') {
+      var rawN = Number($('#rfVal').value)
+      var unit = Number($('#rfUnit').value || 1)
+      if (!Number.isFinite(rawN) || rawN < 0) return toast('请输入有效的非负数字')
+      var sec = rawN === 0 ? 0 : Math.min(86400, Math.max(5, Math.round(rawN * unit)))
+      closePop()
+      updateConfig({ refreshSec: sec }, function () {
+        toast(sec ? '每 ' + U.fmtRefLabel(sec) + ' 自动刷新' : '已关闭自动刷新')
+      })
+      return
+    }
     if (t.id === 'capply') {
       var f = new Date($('#cf').value + 'T00:00:00').getTime(), to = new Date($('#ct').value + 'T00:00:00').getTime()
       if (!(f <= to)) return toast('开始日期需早于结束日期')
@@ -633,6 +695,13 @@
   drawer.addEventListener('change', function (e) {
     if (e.target.id === 'rateIn') updateConfig({ usdToCny: Number(e.target.value) || 7.2 })
     if (e.target.id === 'sbSel') updateConfig({ statusBar: e.target.value })
+    if (e.target.id === 'refCustomIn') {
+      var rv = Number(e.target.value)
+      var rSec = !Number.isFinite(rv) || rv <= 0 ? 0 : Math.min(86400, Math.max(5, Math.round(rv)))
+      updateConfig({ refreshSec: rSec }, function () {
+        toast(rSec ? '每 ' + U.fmtRefLabel(rSec) + ' 自动刷新' : '已关闭自动刷新')
+      })
+    }
     if (e.target.id === 'ctxWarnIn' || e.target.id === 'ctxDangerIn') {
       var w = Math.max(10, Number($('#ctxWarnIn').value) || 400)
       var d = Math.max(w, Number($('#ctxDangerIn').value) || 500)
@@ -659,7 +728,7 @@
     new ResizeObserver(function (es) { S.autoWide = es[0].contentRect.width >= 640; syncWide() }).observe(side)
   }
 
-  document.addEventListener('mousedown', function (e) { if (!e.target.closest('#pop,#modelBtn,#rangeSeg')) closePop() })
+  document.addEventListener('mousedown', function (e) { if (!e.target.closest('#pop,#modelBtn,#rangeSeg,#refSel')) closePop() })
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closePop(); drawer.classList.remove('open') } })
 
   $('#rangeSeg').onclick = function (e) {
@@ -762,10 +831,14 @@
   var $ = function (s) { return document.querySelector(s) }
 
   $('#refSel').onchange = function (e) {
+    if (e.target.value === 'custom') {
+      U.syncRefSelect()
+      U.openCustomRefresh()
+      return
+    }
     var sec = Number(e.target.value)
-    var label = e.target.selectedOptions[0] ? e.target.selectedOptions[0].text : ''
     updateConfig({ refreshSec: sec }, function () {
-      toast(sec ? '每 ' + label + ' 自动刷新' : '已关闭自动刷新')
+      toast(sec ? '每 ' + U.fmtRefLabel(sec) + ' 自动刷新' : '已关闭自动刷新')
     })
   }
 

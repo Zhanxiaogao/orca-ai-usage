@@ -116,10 +116,12 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
       currency: 'CNY',
       usdToCny: 7.3,
       statusBar: 'both',
-      defaultView: 'live'
+      defaultView: 'live',
+      refreshSec: 45
     })
     assert.equal(snap.config.currency, 'CNY')
     assert.equal(snap.config.defaultView, 'live')
+    assert.equal(snap.config.refreshSec, 45)
 
     const csvOut = await worker.request('usage.export', { range: 'today' })
     assert.equal(csvOut.count, 2)

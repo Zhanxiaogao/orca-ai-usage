@@ -70,12 +70,20 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   let syncingSettings = false
   let stopped = false
 
-  const syncFromHostSettings = async (): Promise<boolean> => {
+  const normalizeRefreshSec = (v: unknown, fallback: number): number => {
+    const n = Number(v)
+    if (!Number.isFinite(n)) return fallback
+    if (n <= 0) return 0
+    return Math.min(86_400, Math.max(5, Math.round(n)))
+  }
+
+  const syncFromHostSettings = async (includeRefresh: boolean): Promise<boolean> => {
     try {
       const raw = await orca.settings.get()
       const prevW = store.config.contextWarnK
       const prevD = store.config.contextDangerK
       const prevV = store.config.defaultView
+      const prevR = store.config.refreshSec
       const w = Number(raw?.contextWarnK)
       const d = Number(raw?.contextDangerK)
       if (Number.isFinite(w) && w > 0) store.config.contextWarnK = w
@@ -83,10 +91,14 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       if (raw?.defaultView === 'live' || raw?.defaultView === 'overview') {
         store.config.defaultView = raw.defaultView
       }
+      if (includeRefresh && raw?.refreshSec != null) {
+        store.config.refreshSec = normalizeRefreshSec(raw.refreshSec, store.config.refreshSec)
+      }
       return (
         store.config.contextWarnK !== prevW ||
         store.config.contextDangerK !== prevD ||
-        store.config.defaultView !== prevV
+        store.config.defaultView !== prevV ||
+        store.config.refreshSec !== prevR
       )
     } catch {
       return false
@@ -170,18 +182,19 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
 
   const ready = store
     .load(orca.storage)
-    .then(() => syncFromHostSettings())
+    .then(() => syncFromHostSettings(false))
     .then(
       () => updateStatusBar(),
       (err) => orca.log(`load failed: ${err instanceof Error ? err.message : String(err)}`)
     )
 
   try {
-    settingsSub = orca.settings.onDidChange(() => {
+    settingsSub = orca.settings.onDidChange((change) => {
       if (stopped || syncingSettings) return
-      void syncFromHostSettings().then((changed) => {
+      void syncFromHostSettings(change?.key === 'refreshSec').then((changed) => {
         if (!changed || stopped) return
         void store.saveConfig(orca.storage)
+        scheduleRefreshTimer()
         updateStatusBar()
         safePost(0)
       })
@@ -378,21 +391,29 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       patch?.defaultView === 'live' || patch?.defaultView === 'overview'
         ? patch.defaultView
         : store.config.defaultView || 'overview'
+    const nextRefresh =
+      patch?.refreshSec != null ? normalizeRefreshSec(patch.refreshSec, store.config.refreshSec) : store.config.refreshSec
     store.config = {
       ...store.config,
       ...patch,
       enabledSources: nextEnabled.length ? nextEnabled : store.config.enabledSources,
       usdToCny: Number(patch?.usdToCny || store.config.usdToCny) || 7.2,
       defaultView: nextView,
-      refreshSec: patch?.refreshSec != null ? Math.max(0, Number(patch.refreshSec)) : store.config.refreshSec,
+      refreshSec: nextRefresh,
       contextWarnK: nextWarnK,
       contextDangerK: nextDangerK,
       customPrices: patch?.customPrices ? { ...patch.customPrices } : store.config.customPrices
     }
-    if (patch?.contextWarnK != null || patch?.contextDangerK != null || patch?.defaultView != null) {
+    if (
+      patch?.contextWarnK != null ||
+      patch?.contextDangerK != null ||
+      patch?.defaultView != null ||
+      patch?.refreshSec != null
+    ) {
       syncingSettings = true
       try {
         if (patch?.defaultView != null) await orca.settings.set('defaultView', nextView)
+        if (patch?.refreshSec != null) await orca.settings.set('refreshSec', nextRefresh)
         if (patch?.contextWarnK != null || patch?.contextDangerK != null) {
           await orca.settings.set('contextWarnK', nextWarnK)
           await orca.settings.set('contextDangerK', nextDangerK)
