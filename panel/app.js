@@ -4,27 +4,34 @@
   var $ = function (s) { return document.querySelector(s) }
   var HOUR = 3600000, DAY = 86400000
   var SOURCES = [
-    { id: 'claude', name: 'Claude Code', color: '#ff8b6b', path: '~/.claude/projects/**/*.jsonl' },
-    { id: 'codex', name: 'Codex', color: '#34d399', path: '~/.codex/sessions/**/*.jsonl (+Orca codex home)' },
-    { id: 'antigravity', name: 'Antigravity', color: '#38bdf8', path: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl' },
-    { id: 'gemini', name: 'Gemini CLI', color: '#bd93f9', path: '~/.gemini/tmp/*/chats/*.json' }
+    { id: 'claude', name: 'Claude Code', color: 'var(--src-claude)', path: '~/.claude/projects/**/*.jsonl' },
+    { id: 'codex', name: 'Codex', color: 'var(--src-codex)', path: '~/.codex/sessions/**/*.jsonl (+Orca codex home)' },
+    { id: 'antigravity', name: 'Antigravity', color: 'var(--src-antigravity)', path: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl' },
+    { id: 'gemini', name: 'Gemini CLI', color: 'var(--src-gemini)', path: '~/.gemini/tmp/*/chats/*.json' }
   ]
   var SRC = {}
   SOURCES.forEach(function (s) { SRC[s.id] = s })
-  var PALETTE = ['#bd93f9', '#ff79c6', '#38bdf8', '#34d399', '#ffb86c', '#818cf8', '#f472b6', '#2dd4bf', '#facc15', '#fb7185', '#a78bfa', '#60a5fa']
+  var PALETTE_DARK = ['#bd93f9', '#ff79c6', '#38bdf8', '#34d399', '#ffb86c', '#818cf8', '#f472b6', '#2dd4bf', '#facc15', '#fb7185', '#a78bfa', '#60a5fa']
+  var PALETTE_LIGHT = ['#7c3aed', '#db2777', '#0284c7', '#059669', '#d97706', '#4f46e5', '#be185d', '#0d9488', '#ca8a04', '#e11d48', '#6d28d9', '#2563eb']
+  var SRC_HEX_DARK = { claude: '#ff8b6b', codex: '#34d399', antigravity: '#38bdf8', gemini: '#bd93f9' }
+  var SRC_HEX_LIGHT = { claude: '#ea580c', codex: '#059669', antigravity: '#0284c7', gemini: '#7c3aed' }
 
   var S = {
     range: 'today', from: null, to: null,
     sources: new Set(SOURCES.map(function (s) { return s.id })),
     models: new Set(),
+    projectFilter: null, sessionFilter: null,
     onlyCurrentWs: false, activeWs: null, lastWsSig: '',
     metric: 'tokens', groupBy: 'model', tab: 'model', view: 'overview',
+    compMode: 'tokens', ctxExpanded: null, hiddenSeries: new Set(),
     defaultView: 'overview', viewBooted: false, hashView: false,
     refreshSec: 60, currency: 'USD', usdToCny: 7.2, statusBar: 'both',
     contextWarnK: 400, contextDangerK: 500,
+    dailyBudgetUsd: 0, monthlyBudgetUsd: 0, monthlySubUsd: 0,
+    anomCostUsd: 0.5, anomDurSec: 120,
     enabled: new Set(SOURCES.map(function (s) { return s.id })),
     customPrices: {},
-    liveLimit: 60, liveOnlyAnom: false,
+    liveLimit: 60, liveOnlyAnom: false, liveSort: 'time', liveSearch: '',
     autoWide: false, forceWide: false,
     data: null, modelOpts: [], cfgSnap: null,
     updatedAt: Date.now(), nextRefreshAt: 0, busy: false
@@ -49,7 +56,7 @@
   $('#wideBtn').innerHTML = I.ui('expand')
   $('#gear').innerHTML = I.ui('settings')
   $('#vtOverview').innerHTML = I.ui('overview') + '<span>概览</span>'
-  $('#vtLive').innerHTML = I.ui('live') + '<span>实时明细</span>'
+  $('#vtLive').innerHTML = I.ui('live') + '<span>实时</span>'
   $('#csv').innerHTML = I.ui('download') + '<span>导出 CSV</span>'
   $('#privNote').innerHTML = I.ui('shield') + '<span>仅读取本机日志 · 不上传</span>'
 
@@ -58,10 +65,23 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
     })
   }
+  function isDark() { return document.documentElement.classList.contains('dark') }
   function colorForKey(k) {
     var h = 0, str = String(k || '')
     for (var i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0
-    return PALETTE[h % PALETTE.length]
+    var pal = isDark() ? PALETTE_DARK : PALETTE_LIGHT
+    return pal[h % pal.length]
+  }
+  function resolveSeriesColor(sr) {
+    if (sr.key === '__other__') return isDark() ? '#94a3b8' : '#64748b'
+    var srcMap = isDark() ? SRC_HEX_DARK : SRC_HEX_LIGHT
+    if (srcMap[sr.key]) return srcMap[sr.key]
+    return colorForKey(sr.key)
+  }
+  function fmtHeroHtml(str) {
+    var m = String(str).match(/^([^0-9]*[0-9,]+)(\.[0-9]+)?([KMB%]?)$/)
+    if (!m) return esc(str)
+    return esc(m[1]) + (m[2] ? '<span class="kv-sub">' + esc(m[2]) + '</span>' : '') + (m[3] ? '<span class="kv-sub">' + esc(m[3]) + '</span>' : '')
   }
   function pad2(n) { return String(n).padStart(2, '0') }
   function sod(t) { var d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime() }
@@ -92,22 +112,24 @@
   }
   function req(name, input) {
     if (!api || !api.plugin || !api.plugin.request) return Promise.reject(new Error('Orca bridge unavailable'))
-    return api.plugin.request(name, input, { timeoutMs: 25000 })
+    var clean = input == null ? undefined : JSON.parse(JSON.stringify(input))
+    return api.plugin.request(name, clean, { timeoutMs: 25000 })
   }
-  window.__AI_USAGE = { S: S, SOURCES: SOURCES, SRC: SRC, I: I, esc: esc, colorForKey: colorForKey, sod: sod, fmtTok: fmtTok, fmtCost: fmtCost, fmtMetric: fmtMetric, fmtSec: fmtSec, durCls: durCls, fmtTime: fmtTime, fmtClock: fmtClock, fmtDate: fmtDate, isoDate: isoDate, toast: toast, req: req, HOUR: HOUR, DAY: DAY }
+  window.__AI_USAGE = { S: S, SOURCES: SOURCES, SRC: SRC, I: I, esc: esc, colorForKey: colorForKey, resolveSeriesColor: resolveSeriesColor, fmtHeroHtml: fmtHeroHtml, sod: sod, fmtTok: fmtTok, fmtCost: fmtCost, fmtMetric: fmtMetric, fmtSec: fmtSec, durCls: durCls, fmtTime: fmtTime, fmtClock: fmtClock, fmtDate: fmtDate, isoDate: isoDate, toast: toast, req: req, HOUR: HOUR, DAY: DAY }
 })()
 
 ;(function () {
   var U = window.__AI_USAGE
   var S = U.S, SOURCES = U.SOURCES, SRC = U.SRC, I = U.I, esc = U.esc
-  var fmtTok = U.fmtTok, fmtCost = U.fmtCost, fmtSec = U.fmtSec
-  var fmtTime = U.fmtTime, fmtDate = U.fmtDate
+  var fmtTok = U.fmtTok, fmtCost = U.fmtCost, fmtSec = U.fmtSec, fmtHeroHtml = U.fmtHeroHtml
+  var fmtTime = U.fmtTime, fmtDate = U.fmtDate, isoDate = U.isoDate
   var $ = function (s) { return document.querySelector(s) }
 
-  function deltaHtml(cur, old) {
+  function deltaHtml(cur, old, invertColor) {
     if (!old) return '<span class="dl flat">—</span>'
     var d = ((cur - old) / old) * 100
-    return '<span class="dl ' + (d >= 0 ? 'up' : 'down') + '" title="较上一周期同时段">' + (d >= 0 ? '↑' : '↓') + Math.abs(d).toFixed(0) + '%</span>'
+    var cls = invertColor ? (d >= 0 ? 'down' : 'up') : (d >= 0 ? 'up' : 'down')
+    return '<span class="dl ' + cls + '" title="较上一周期同时段">' + (d >= 0 ? '↑' : '↓') + Math.abs(d).toFixed(0) + '%</span>'
   }
 
   function priceTagOf(priceInfo) {
@@ -147,7 +169,10 @@
         el.classList.toggle('on', el.dataset[attr] === val)
       })
     }
-    setOn('#rangeSeg', 'r', S.range)
+    var rangeKey = S.range === '24h' ? 'custom' : S.range
+    setOn('#rangeSeg', 'r', rangeKey)
+    var cb = $('#customBtn')
+    if (cb) cb.textContent = S.range === '24h' ? '近24h' : '自定义'
     setOn('#metricSeg', 'm', S.metric)
     setOn('#groupSeg', 'g', S.groupBy)
     setOn('#tabs', 't', S.tab)
@@ -176,35 +201,146 @@
       ? '正在跟随当前工作树' + (wsName ? '：' + wsName : '') + '（点击恢复全部工作区）'
       : '点击仅统计当前聚焦的 Orca 工作树' + (wsName ? '（' + wsName + '）' : '')
     wsBtn.innerHTML = I.ui('branch') +
-      '<span style="overflow:hidden;text-overflow:ellipsis">' + esc(S.onlyCurrentWs ? (wsName || '当前工作树') : '当前工作树') + '</span>'
+      '<span style="overflow:hidden;text-overflow:ellipsis">' + esc(S.onlyCurrentWs ? (wsName || '当前工作树') : '工作树') + '</span>'
 
     var n = S.models.size
     var firstM = n ? Array.from(S.models)[0] : ''
     var leadIcon = n === 1 ? I.vendorForModel(firstM) : I.ui('cpu')
     var labelTxt = n === 0 ? '全部模型' : n === 1 ? esc(firstM) : n + ' 个模型'
     $('#modelBtn').innerHTML = leadIcon + '<span style="overflow:hidden;text-overflow:ellipsis">' + labelTxt + '</span>' + I.ui('chevron', 'chev')
+
+    var pills = []
+    if (S.onlyCurrentWs) pills.push(['ws', '工作树: ' + (wsName || '当前')])
+    if (S.projectFilter) pills.push(['proj', '项目: ' + S.projectFilter.project + (S.projectFilter.branch ? '/' + S.projectFilter.branch : '')])
+    if (S.sessionFilter) pills.push(['sess', '会话: ' + (S.sessionFilter.label || S.sessionFilter.session)])
+    if (n > 0) pills.push(['models', n === 1 ? '模型: ' + firstM : '模型: ' + n + ' 个'])
+    if (!allSelected && S.sources.size > 0) {
+      var sn = Array.from(S.sources).map(function (id) { return SRC[id] ? SRC[id].name : id }).join(', ')
+      pills.push(['src', '来源: ' + sn])
+    }
+    if (S.range === 'custom' && S.from != null) {
+      pills.push(['date', S.from === S.to ? '日期: ' + isoDate(S.from) : isoDate(S.from) + ' ~ ' + isoDate(S.to)])
+    }
+    var af = $('#activeFilters')
+    if (af) {
+      if (pills.length) {
+        af.style.display = ''
+        af.innerHTML = pills.map(function (p) {
+          return '<button type="button" class="afpill" data-clear="' + p[0] + '"><span>' + esc(p[1]) + '</span>' + I.ui('close') + '</button>'
+        }).join('') + '<button type="button" class="af-reset" data-clear="all">重置</button>'
+      } else {
+        af.style.display = 'none'
+        af.innerHTML = ''
+      }
+    }
   }
 
+  function fmtK(tokens) {
+    var k = Number(tokens || 0) / 1000
+    return k >= 10 ? Math.round(k) + 'k' : k >= 1 ? Number(k.toFixed(1)) + 'k' : String(Math.round(tokens || 0))
+  }
+
+  function renderContextStrip(d) {
+    var el = $('#ctxStrip')
+    if (!el) return
+    var cw = d.contextWater
+    var list = cw && cw.active ? cw.active : []
+    if (!list.length) { el.style.display = 'none'; return }
+    el.style.display = ''
+    el.className = 'card ctx-card' + (cw.level === 'danger' ? ' danger' : cw.level === 'warning' ? ' warn' : '')
+    var expanded = S.ctxExpanded !== null ? S.ctxExpanded : cw.level !== 'normal'
+    var warnK = cw.warnK || 400, dangerK = cw.dangerK || 500
+    var maxScale = Math.max(1000, dangerK * 1.4, Math.ceil((list[0].contextTokens / 1000) / 100) * 100)
+    var badgeTxt = cw.level === 'danger' ? '高危 ≥' + dangerK + 'k' : cw.level === 'warning' ? '预警 ≥' + warnK + 'k' : list.length + ' 个活跃'
+    var hd = '<div class="ctx-hd" id="ctxToggle"><b class="sec-title">' + I.ui('alert') + ' 活跃上下文水位</b>' +
+      '<span class="ctx-badge">' + esc(badgeTxt) + '</span><span class="grow"></span>' +
+      '<span class="muted num">最高 ' + esc(fmtK(list[0].contextTokens)) + '</span>' + I.ui('chevron', 'chev') + '</div>'
+    if (!expanded) { el.innerHTML = hd; return }
+    var rowsHtml = list.slice(0, 4).map(function (it) {
+      var k = it.contextTokens / 1000
+      var pct = Math.min(100, (k / maxScale) * 100)
+      var tone = k >= dangerK ? ' danger' : k >= warnK ? ' warn' : ''
+      var m200 = Math.min(98, (200 / maxScale) * 100)
+      var mWarn = Math.min(98, (warnK / maxScale) * 100)
+      var src = SRC[it.source] || { color: 'var(--pri)' }
+      return '<div class="ctx-item"><div class="ctx-top"><span class="mini-b" style="--c:' + src.color + '">' + I.brand(it.source) + '</span>' +
+        '<span class="ctx-lbl" title="' + esc(it.title || it.label) + '">' + esc(it.label) + '</span>' +
+        '<span class="ctx-val">' + esc(fmtK(it.contextTokens)) + '</span>' +
+        '<button type="button" class="ws-btn" data-open-ws="1" data-cwd="' + esc(it.cwd || '') + '" data-proj="' + esc(it.project || '') + '" data-branch="' + esc(it.branch || '') + '" title="跳转到对应工作树">' + I.ui('external') + '</button></div>' +
+        '<div class="ctx-track" title="标线：200k 阶梯价 / ' + warnK + 'k 预警"><div class="ctx-fill' + tone + '" style="width:' + pct.toFixed(1) + '%"></div>' +
+        '<i class="ctx-mark" style="left:' + m200.toFixed(1) + '%"></i><i class="ctx-mark" style="left:' + mWarn.toFixed(1) + '%"></i></div></div>'
+    }).join('')
+    el.innerHTML = hd + '<div class="ctx-list">' + rowsHtml + '</div>'
+  }
+
+  function renderCompBar(s) {
+    var el = $('#compBar')
+    if (!el) return
+    if (!s || !s.tokens) { el.style.display = 'none'; return }
+    el.style.display = ''
+    var isCost = S.compMode === 'cost'
+    var items = isCost
+      ? [['普通输入', s.inputCost || 0, 'var(--comp-in)'], ['缓存读', s.cachedCost || 0, 'var(--comp-cr)'], ['缓存写', s.cacheWriteCost || 0, 'var(--comp-cw)'], ['输出', s.outputCost || 0, 'var(--comp-out)']]
+      : [['普通输入', s.input || 0, 'var(--comp-in)'], ['缓存读', s.cached || 0, 'var(--comp-cr)'], ['缓存写', s.cacheWrite || 0, 'var(--comp-cw)'], ['输出', s.output || 0, 'var(--comp-out)']]
+    var tot = items.reduce(function (a, b) { return a + b[1] }, 0) || 1
+    var fmtV = isCost ? fmtCost : fmtTok
+    var segs = items.map(function (it) {
+      var p = (it[1] / tot) * 100
+      return p > 0.3 ? '<span class="comp-seg" style="width:' + p.toFixed(2) + '%;background:' + it[2] + '" title="' + esc(it[0] + ' ' + fmtV(it[1]) + ' (' + p.toFixed(1) + '%)') + '"></span>' : ''
+    }).join('')
+    var leg = items.map(function (it) {
+      var p = (it[1] / tot) * 100
+      return '<div class="comp-it"><i class="sw-dot" style="background:' + it[2] + '"></i><span class="muted">' + it[0] + '</span><span class="c-val">' + esc(fmtV(it[1])) + '</span><span class="c-pct">' + p.toFixed(0) + '%</span></div>'
+    }).join('')
+    var reasonHtml = s.reasoning > 0 ? '<span class="muted num" style="margin-right:4px">含推理 ' + esc(fmtTok(s.reasoning)) + '</span>' : ''
+    el.innerHTML =
+      '<div class="chd" style="margin-bottom:6px"><b class="sec-title">' + I.ui('layers') + ' 结构拆解</b><span class="grow"></span>' + reasonHtml +
+      '<div class="seg sm" id="compSeg"><button data-cm="tokens" class="' + (!isCost ? 'on' : '') + '">Tokens</button><button data-cm="cost" class="' + (isCost ? 'on' : '') + '">费用</button></div></div>' +
+      '<div class="comp-bar">' + segs + '</div><div class="comp-leg">' + leg + '</div>'
+  }
   function renderOverview(d) {
+    renderContextStrip(d)
     var s = d.summary, p = d.prevSummary, sp = d.speed
     var over200kN = Number(s.over200k || 0)
-    var costSub = '缓存省 ' + fmtCost(s.saved) +
-      (s.unpriced ? ' · ' + s.unpriced + ' 未定价' : '') +
+    var costSubHtml = '缓存省 ' + esc(fmtCost(s.saved)) +
+      (s.unpriced ? ' <button type="button" class="unp-link" id="goUnpriced" title="点击去补充未定价模型单价">' + s.unpriced + ' 未定价</button>' : '') +
       (over200kN ? ' · ' + over200kN + ' >200k' : '')
+    var budgetHtml = ''
+    var budgetUsd = S.range === 'today' ? S.dailyBudgetUsd : S.range === 'month' ? S.monthlyBudgetUsd : 0
+    var projText = ''
+    if (S.range === 'month' && s.cost > 0) {
+      var nowD = new Date()
+      var daysInMo = new Date(nowD.getFullYear(), nowD.getMonth() + 1, 0).getDate()
+      var elapsed = Math.max(0.25, (nowD.getDate() - 1) + (nowD.getHours() + nowD.getMinutes() / 60) / 24)
+      projText = '预计 ' + fmtCost((s.cost / elapsed) * daysInMo)
+    }
+    var roiText = S.range === 'month' && S.monthlySubUsd > 0 ? '回本 ' + (s.cost / S.monthlySubUsd).toFixed(1) + 'x' : ''
+    if (budgetUsd > 0) {
+      var bp = (s.cost / budgetUsd) * 100
+      var bCls = bp >= 100 ? ' over' : bp >= 80 ? ' warn' : ''
+      var bLabel = (S.range === 'today' ? '日预算 ' : '月预算 ') + bp.toFixed(0) + '%'
+      budgetHtml = '<div class="kbudget"><div class="kbudget-track"><div class="kbudget-fill' + bCls + '" style="width:' + Math.min(100, bp).toFixed(1) + '%"></div></div>' +
+        '<div class="kbudget-meta"><span>' + esc(bLabel) + '</span><span>' + esc(roiText || projText || fmtCost(budgetUsd)) + '</span></div></div>'
+    } else if (roiText || projText) {
+      budgetHtml = '<div class="kbudget"><div class="kbudget-meta"><span>' + esc(projText) + '</span><b>' + esc(roiText) + '</b></div></div>'
+    }
+
     var cards = [
-      ['tokens', '#bd93f9', '总 Tokens', fmtTok(s.tokens), deltaHtml(s.tokens, p.tokens), '入 ' + fmtTok(s.input) + ' · 出 ' + fmtTok(s.output)],
-      ['cost', '#34d399', '估算费用', fmtCost(s.cost), deltaHtml(s.cost, p.cost), costSub],
-      ['requests', '#38bdf8', '请求数', s.requests.toLocaleString(), deltaHtml(s.requests, p.requests), s.sessions + ' 个会话'],
-      ['cache', '#ff79c6', '缓存命中', (s.hitRate * 100).toFixed(1) + '%', deltaHtml(s.hitRate, p.hitRate), '读 ' + fmtTok(s.cached) + ' · 写 ' + fmtTok(s.cacheWrite)]
+      ['tokens', 'var(--c-tokens)', '总 Tokens', fmtTok(s.tokens), deltaHtml(s.tokens, p.tokens, false), esc('入 ' + fmtTok(s.input) + ' · 出 ' + fmtTok(s.output)), ''],
+      ['cost', 'var(--c-cost)', '估算费用', fmtCost(s.cost), deltaHtml(s.cost, p.cost, false), costSubHtml, budgetHtml],
+      ['requests', 'var(--c-requests)', '请求数', s.requests.toLocaleString(), deltaHtml(s.requests, p.requests, false), esc(s.sessions + ' 个会话'), ''],
+      ['cache', 'var(--c-cache)', '缓存命中', (s.hitRate * 100).toFixed(1) + '%', deltaHtml(s.hitRate, p.hitRate, true), esc('读 ' + fmtTok(s.cached) + ' · 写 ' + fmtTok(s.cacheWrite)), '']
     ]
     $('#cards').innerHTML = cards.map(function (c) {
       var bg = 'color-mix(in srgb,' + c[1] + ' 16%,var(--well))'
-      return '<div class="kc"><div class="kl"><span class="kl-left"><span class="kico" style="background:' + bg + ';color:' + c[1] + '">' + I.ui(c[0]) + '</span>' + c[2] + '</span>' + c[4] + '</div>' +
-        '<div class="kv">' + esc(c[3]) + '</div><div class="ks" title="' + esc(c[5]) + '">' + esc(c[5]) + '</div></div>'
+      return '<div class="kc" style="--ka:' + c[1] + '"><div class="kl"><span class="kl-left"><span class="kico" style="background:' + bg + ';color:' + c[1] + '">' + I.ui(c[0]) + '</span>' + c[2] + '</span>' + c[4] + '</div>' +
+        '<div class="kv">' + fmtHeroHtml(c[3]) + '</div><div class="ks">' + c[5] + '</div>' + c[6] + '</div>'
     }).join('')
 
+    renderCompBar(s)
+
     $('#speedStrip').innerHTML =
-      '<div class="chd" style="margin-bottom:7px"><b class="sec-title">' + I.ui('gauge') + ' 生成速度</b><span class="grow"></span><span class="muted" title="P50 即中位数：将有效请求按速度排序后居于中间 50% 的速度，比平均值更不易受偶发慢请求干扰">中位数 (P50) · 本地时间戳 ≈</span></div>' +
+      '<div class="chd" style="margin-bottom:8px"><b class="sec-title">' + I.ui('gauge') + ' 生成速度</b><span class="grow"></span><span class="muted" title="P50 即中位数：将有效请求按速度排序后居于中间 50% 的速度，比平均值更不易受偶发慢请求干扰">中位数 (P50) · 本地时间戳 ≈</span></div>' +
       '<div class="sstrip">' +
       '<div class="scell"><small>速度</small><span>' + (sp.p50Speed != null ? Math.round(sp.p50Speed) + ' <em class="unit">tok/s</em>' : '—') + '</span></div>' +
       '<div class="scell"><small>首字</small><span>' + (sp.p50TtftMs != null ? '≈' + fmtSec(sp.p50TtftMs) : '—') + '</span></div>' +
@@ -227,10 +363,17 @@
   var durCls = U.durCls, fmtClock = U.fmtClock, isoDate = U.isoDate, priceTagOf = U.priceTagOf
   var $ = function (s) { return document.querySelector(s) }
 
-  function renderChartsAndBreakdown(d) {
-    var tr = window.UsageChart.renderTrendSvg(d.trend, d.summary.requests > 0, fmtMetric)
+  function renderTrendOnly(d) {
+    var tr = window.UsageChart.renderTrendSvg(d.trend, d.summary.requests > 0, fmtMetric, {
+      hiddenSeries: S.hiddenSeries,
+      resolveColor: U.resolveSeriesColor
+    })
     $('#chart').innerHTML = tr.svgHtml
     $('#legend').innerHTML = tr.legendHtml
+  }
+
+  function renderChartsAndBreakdown(d) {
+    renderTrendOnly(d)
 
     var rows = d.breakdown || []
     $('#bd').innerHTML = rows.length ? rows.map(function (g) {
@@ -240,7 +383,9 @@
         : S.tab === 'model' ? I.vendorForModel(g.key)
           : S.tab === 'project' ? I.ui('folder') : I.ui('chat')
       var attr = S.tab === 'model' ? 'data-model="' + esc(g.key) + '"'
-        : S.tab === 'source' ? 'data-src="' + esc(g.key) + '"' : ''
+        : S.tab === 'source' ? 'data-src="' + esc(g.key) + '"'
+          : S.tab === 'project' ? 'data-proj="' + esc(g.project || g.name) + '" data-branch="' + esc(g.branch || '') + '"'
+            : 'data-sess="' + esc(g.session || g.key.split(':').slice(1).join(':')) + '" data-sess-src="' + esc(g.source || '') + '" data-sess-label="' + esc(g.name) + '"'
       var branchHtml = g.branch ? ' <span class="bpill">' + I.ui('branch') + esc(g.branch) + '</span>' : ''
       var jumpHtml = (S.tab === 'session' || S.tab === 'project')
         ? ' <button type="button" class="ws-btn" data-open-ws="1" data-cwd="' + esc(g.cwd || '') + '" data-proj="' + esc(g.project || '') + '" data-branch="' + esc(g.branch || '') + '" title="跳转到对应工作树" aria-label="跳转到对应工作树">' + I.ui('external') + '</button>'
@@ -253,8 +398,16 @@
         '<div class="rs"><span>' + esc(subText) + '</span><span class="num">' + (S.metric === 'speed' ? (g.cost ? fmtCost(g.cost) : '') : g.pct.toFixed(1) + '%') + '</span></div></div></div>'
     }).join('') : '<div class="empty">该时间段暂无用量记录</div>'
 
-    $('#heat').innerHTML = window.UsageChart.renderHeatmapHtml(d.heatmap, fmtMetric, isoDate)
+    var selDay = S.range === 'custom' && S.from != null && S.from === S.to ? S.from : 0
+    $('#heat').innerHTML = window.UsageChart.renderHeatmapHtml(d.heatmap, fmtMetric, isoDate, selDay)
     $('#heatSum').textContent = (S.metric === 'speed' ? '中位 ' : '合计 ') + fmtMetric(d.heatmap ? d.heatmap.total : 0)
+    var hh = $('#heatHint')
+    if (hh && d.heatmap) {
+      var parts = []
+      if (d.heatmap.streak > 0) parts.push('连续 ' + d.heatmap.streak + ' 天')
+      if (d.heatmap.bestDay) parts.push('峰值 ' + U.fmtDate(d.heatmap.bestDay.day) + ' (' + fmtMetric(d.heatmap.bestDay.value) + ')')
+      hh.textContent = parts.length ? parts.join(' · ') : '点击某天查看'
+    }
   }
 
   function renderLive(d) {
@@ -275,8 +428,9 @@
     var compact = rows.map(function (e) {
       var src = SRC[e.source] || { name: e.source, color: '#bd93f9' }
       var cls = 'lr' + (e.isNew ? ' new' : '') + (e.anomalies && e.anomalies.length ? ' anom' : '')
+      var modelDisp = e.reqModel && e.reqModel !== e.model ? e.reqModel + ' → ' + e.model : e.model
       return '<div class="' + cls + '" data-id="' + esc(e.id) + '">' +
-        '<div class="l1"><b class="mono-t">' + fmtClock(e.ts) + '</b><span class="mini-b" style="--c:' + src.color + '">' + I.brand(e.source) + esc(src.name) + '</span><span class="lm">' + esc(e.model) + '</span>' + costHtml(e) + '</div>' +
+        '<div class="l1"><b class="mono-t">' + fmtClock(e.ts) + '</b><span class="mini-b" style="--c:' + src.color + '">' + I.brand(e.source) + esc(src.name) + '</span><span class="lm" title="' + esc(modelDisp) + '">' + esc(modelDisp) + '</span>' + costHtml(e) + '</div>' +
         '<div class="l2"><span>↑' + fmtTok(e.input + e.cached + e.cacheWrite) + ' ↓' + fmtTok(e.output) + '</span><span>命中 ' + hitStr(e) + '</span><span class="grow"></span><span>首字 ' + ttftStr(e) + '</span><span class="' + durCls(e.durMs) + '">' + durStr(e) + '</span><span>' + spStr(e) + '</span>' + stStr(e) + '</div>' +
         (e.anomalies && e.anomalies.length ? '<div class="l2">' + aTags(e) + '</div>' : '') + '</div>'
     }).join('')
@@ -289,13 +443,24 @@
         return '<tr class="' + cls.trim() + '" data-id="' + esc(e.id) + '"><td class="mono-t">' + fmtClock(e.ts) + '</td><td><span class="mini-b" style="--c:' + src.color + '">' + I.brand(e.source) + esc(src.name) + '</span></td><td class="muted">' + esc(e.reqModel || '—') + '</td><td>' + projCell + '</td><td class="mcell">' + esc(e.model) + ' ' + aTags(e) + '</td><td>' + fmtTok(e.input + e.cached + e.cacheWrite) + '</td><td>' + fmtTok(e.output) + '</td><td>' + hitStr(e) + '</td><td>' + costHtml(e) + '</td><td>' + ttftStr(e) + '</td><td class="' + durCls(e.durMs) + '">' + durStr(e) + '</td><td>' + spStr(e) + '</td><td>' + stStr(e) + '</td></tr>'
       }).join('') + '</tbody></table></div>'
 
+    var sortOpts = [['time', '最新'], ['cost', '费用最高'], ['dur', '耗时最长'], ['ctx', '上下文最大']]
+    var prevFocus = document.activeElement && document.activeElement.id === 'liveSearch'
+    var prevPos = prevFocus ? document.activeElement.selectionStart : null
     $('#vLive').innerHTML =
-      '<div class="lbar"><span class="muted">共 ' + lv.total + ' 条 · 最新在上</span><span class="grow"></span>' +
-      '<button class="chip all-chip ' + (S.liveOnlyAnom ? '' : 'off') + '" style="--c:var(--red)" id="liveErr">' + I.ui('alert') + ' 仅异常 ' + lv.anomCount + '</button></div>' +
-      '<div class="card" style="padding:4px 8px"><div class="lcompact">' + (compact || '<div class="empty">该时间段暂无请求记录</div>') + '</div>' + (rows.length ? table : '') +
+      '<div class="lbar">' +
+      '<div class="search-box lsearch">' + I.ui('search') + '<input type="text" id="liveSearch" placeholder="搜项目 / 模型 / 会话…" value="' + esc(S.liveSearch) + '"></div>' +
+      '<select class="lsort" id="liveSort" aria-label="排序方式">' + sortOpts.map(function (o) { return '<option value="' + o[0] + '"' + (S.liveSort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>' }).join('') + '</select>' +
+      '<button class="chip all-chip ' + (S.liveOnlyAnom ? '' : 'off') + '" style="--c:var(--red)" id="liveErr">' + I.ui('alert') + ' 异常 ' + lv.anomCount + '</button>' +
+      '<span class="muted num" style="margin-left:auto">共 ' + lv.total + ' 条</span></div>' +
+      '<div class="card" style="padding:4px 8px"><div class="lcompact">' + (compact || '<div class="empty">该时间段暂无匹配请求</div>') + '</div>' + (rows.length ? table : '') +
       (lv.hasMore ? '<div style="text-align:center;padding:8px"><button class="btn" id="liveMore">加载更多</button></div>' : '') + '</div>'
+    if (prevFocus) {
+      var inp = $('#liveSearch')
+      if (inp) { inp.focus(); if (prevPos != null) inp.setSelectionRange(prevPos, prevPos) }
+    }
   }
 
+  U.renderTrendOnly = renderTrendOnly
   U.renderChartsAndBreakdown = renderChartsAndBreakdown
   U.renderLive = renderLive
 })()
@@ -309,10 +474,22 @@
   var pop = $('#pop'), drawer = $('#drawer')
 
   function closePop() { pop.classList.remove('open') }
-  function openPop(html, topPx) {
+  function openPop(html, anchorOrY) {
     pop.innerHTML = html
-    pop.style.top = Math.max(48, topPx || 90) + 'px'
     pop.classList.add('open')
+    var side = $('#side')
+    var sr = side.getBoundingClientRect()
+    var rawTop = 90
+    if (anchorOrY && typeof anchorOrY === 'object' && anchorOrY.getBoundingClientRect) {
+      rawTop = anchorOrY.getBoundingClientRect().bottom - sr.top + 6
+    } else if (typeof anchorOrY === 'number') {
+      rawTop = anchorOrY
+    }
+    var popH = pop.offsetHeight || 220
+    var visTop = Math.max(48, window.scrollY + 52)
+    var visMax = Math.max(visTop, window.scrollY + window.innerHeight - popH - 14)
+    var clamped = Math.max(visTop, Math.min(rawTop, visMax))
+    pop.style.top = Math.round(clamped) + 'px'
   }
 
   function openDetail(id, clickY) {
@@ -370,7 +547,7 @@
       '<div style="display:flex;gap:6px;margin:8px 0"><input type="date" id="cf" value="' + isoDate(a) + '"><input type="date" id="ct" value="' + isoDate(Math.max(a, b - 1)) + '"></div>' +
       '<div class="chips">' + qs.map(function (q) { return '<button class="chip all-chip" data-q="' + q[1] + '">' + q[0] + '</button>' }).join('') + '</div>' +
       '<div style="display:flex;justify-content:flex-end;gap:6px;margin-top:10px"><button class="btn" data-close>取消</button><button class="btn pri" id="capply">应用</button></div>',
-      84
+      $('#rangeSeg')
     )
   }
 
@@ -387,7 +564,7 @@
       '<option value="60" ' + (isMin ? 'selected' : '') + '>分钟 (m)</option></select></div>' +
       '<div class="muted">最小 5 秒（输入 0 关闭自动刷新），设置会自动保存</div>' +
       '<div style="display:flex;justify-content:flex-end;gap:6px;margin-top:10px"><button class="btn" data-close>取消</button><button class="btn pri" id="rfSave">保存</button></div>',
-      48
+      $('#refSel')
     )
     var inp = $('#rfVal')
     if (inp) {
@@ -424,7 +601,7 @@
       '<div class="search-box">' + I.ui('search') + '<input type="text" id="mq" placeholder="搜索模型…"></div>' +
       '<div class="ml" id="ml"><div class="empty">加载中…</div></div>' +
       '<div style="display:flex;justify-content:space-between;margin-top:8px"><button class="btn" id="mclear">全部模型</button><button class="btn pri" data-close>完成</button></div>',
-      122
+      $('#modelBtn')
     )
     var mq = $('#mq')
     if (mq) { mq.oninput = function (e) { renderModelList(e.target.value) }; mq.focus() }
@@ -469,7 +646,16 @@
       '<input type="number" id="ctxWarnIn" value="' + (cfg.contextWarnK || 400) + '" step="10" min="10" style="width:74px" title="预警阈值 (k)">' +
       '<input type="number" id="ctxDangerIn" value="' + (cfg.contextDangerK || 500) + '" step="10" min="10" style="width:74px" title="高危阈值 (k)"></div>' +
       '<div class="muted">扫描近 15 分钟活跃会话单轮上下文，超阈值时在底部状态栏独立预警（与 Orca 插件设置实时同步）</div></div>' +
-      '<div class="dsec"><h4>模型单价 <span class="muted">USD / 1M tokens（点击模型可自定义）</span></h4>' +
+      '<div class="dsec"><h4>预算、订阅与异常检测</h4>' +
+      '<div class="srow"><span style="flex:1">日预算 / 月预算（USD，0 关闭）</span>' +
+      '<input type="number" id="dayBudIn" value="' + (cfg.dailyBudgetUsd || 0) + '" step="1" min="0" style="width:74px" title="日预算 USD">' +
+      '<input type="number" id="monBudIn" value="' + (cfg.monthlyBudgetUsd || 0) + '" step="10" min="0" style="width:74px" title="月预算 USD"></div>' +
+      '<div class="srow"><span style="flex:1">月订阅费（USD，用于「本月」回本计算）</span>' +
+      '<input type="number" id="monSubIn" value="' + (cfg.monthlySubUsd || 0) + '" step="10" min="0" style="width:86px"></div>' +
+      '<div class="srow"><span style="flex:1">单次异常标红：费用 ($) / 耗时 (秒)</span>' +
+      '<input type="number" id="anomCostIn" value="' + (cfg.anomCostUsd != null ? cfg.anomCostUsd : 0.5) + '" step="0.1" min="0" style="width:74px" title="单次高费用阈值 USD">' +
+      '<input type="number" id="anomDurIn" value="' + (cfg.anomDurSec != null ? cfg.anomDurSec : 120) + '" step="10" min="0" style="width:74px" title="单次超慢阈值秒"></div></div>' +
+      '<div class="dsec" id="priceSec"><h4>模型单价 <span class="muted">USD / 1M tokens（点击模型可自定义）</span></h4>' +
       '<div class="srow"><span style="flex:1" class="muted">自定义 › 官方厂商 › 第三方渠道 · 上次同步 ' + esc(syncTxt) + '</span><button class="btn" id="syncP">立即同步</button></div>' +
       '<table class="ptbl"><tr class="muted"><td>模型</td><td>输入</td><td>输出</td><td>缓读</td><td>缓写</td></tr>' +
       snap.models.map(function (item) {
@@ -481,7 +667,15 @@
     drawer.classList.add('open')
   }
 
-  function openSettings() { req('usage.config.get', {}).then(renderSettingsHtml) }
+  function openSettings(scrollToPrices) {
+    req('usage.config.get', {}).then(function (snap) {
+      renderSettingsHtml(snap)
+      if (scrollToPrices) {
+        var ps = $('#priceSec')
+        if (ps) setTimeout(function () { ps.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, 60)
+      }
+    })
+  }
 
   function openPriceEditor(model) {
     var existing = S.customPrices[model]
@@ -530,6 +724,11 @@
     S.refreshSec = cfg.refreshSec != null ? Number(cfg.refreshSec) : 60
     S.contextWarnK = Number(cfg.contextWarnK || 400)
     S.contextDangerK = Number(cfg.contextDangerK || 500)
+    S.dailyBudgetUsd = Number(cfg.dailyBudgetUsd || 0)
+    S.monthlyBudgetUsd = Number(cfg.monthlyBudgetUsd || 0)
+    S.monthlySubUsd = Number(cfg.monthlySubUsd || 0)
+    S.anomCostUsd = cfg.anomCostUsd != null ? Number(cfg.anomCostUsd) : 0.5
+    S.anomDurSec = cfg.anomDurSec != null ? Number(cfg.anomDurSec) : 120
     S.customPrices = cfg.customPrices || {}
     var prevEn = S.enabled
     S.enabled = new Set(cfg.enabledSources || ['claude', 'codex', 'antigravity', 'gemini'])
@@ -566,8 +765,11 @@
       range: S.range, from: S.from, to: S.to,
       sources: Array.from(S.sources), models: Array.from(S.models),
       onlyCurrentWorkspace: S.onlyCurrentWs,
+      projectFilter: S.projectFilter,
+      sessionFilter: S.sessionFilter ? { source: S.sessionFilter.source, session: S.sessionFilter.session } : null,
       metric: S.metric, groupBy: S.groupBy, tab: S.tab,
-      liveLimit: S.liveLimit, liveOnlyAnom: S.liveOnlyAnom
+      liveLimit: S.liveLimit, liveOnlyAnom: S.liveOnlyAnom,
+      liveSort: S.liveSort, liveSearch: S.liveSearch
     }).then(function (d) {
       S.data = d
       S.activeWs = d.activeWorkspace || null
@@ -707,6 +909,17 @@
       var d = Math.max(w, Number($('#ctxDangerIn').value) || 500)
       updateConfig({ contextWarnK: w, contextDangerK: d }, function () { toast('上下文预警阈值已更新 (' + w + 'k / ' + d + 'k)') })
     }
+    if (e.target.id === 'dayBudIn' || e.target.id === 'monBudIn' || e.target.id === 'monSubIn') {
+      var db = Math.max(0, Number($('#dayBudIn').value) || 0)
+      var mb = Math.max(0, Number($('#monBudIn').value) || 0)
+      var ms = Math.max(0, Number($('#monSubIn').value) || 0)
+      updateConfig({ dailyBudgetUsd: db, monthlyBudgetUsd: mb, monthlySubUsd: ms }, function () { toast('预算与订阅设置已保存') })
+    }
+    if (e.target.id === 'anomCostIn' || e.target.id === 'anomDurIn') {
+      var ac = Math.max(0, Number($('#anomCostIn').value))
+      var ad = Math.max(0, Number($('#anomDurIn').value))
+      updateConfig({ anomCostUsd: Number.isFinite(ac) ? ac : 0.5, anomDurSec: Number.isFinite(ad) ? ad : 120 }, function () { toast('异常检测阈值已保存') })
+    }
   })
 })()
 
@@ -760,7 +973,7 @@
     S.sources = new Set([b.dataset.src]); fetchAndRender(false); toast('仅看 ' + SRC[b.dataset.src].name)
   }
   $('#metricSeg').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.metric = b.dataset.m; fetchAndRender(false) } }
-  $('#groupSeg').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.groupBy = b.dataset.g; fetchAndRender(false) } }
+  $('#groupSeg').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.groupBy = b.dataset.g; S.hiddenSeries.clear(); fetchAndRender(false) } }
   $('#tabs').onclick = function (e) { var b = e.target.closest('button'); if (b) { S.tab = b.dataset.t; fetchAndRender(false) } }
   $('#viewTabs').onclick = function (e) {
     var b = e.target.closest('button'); if (!b) return
@@ -775,12 +988,67 @@
       }).catch(function () {})
     }
   }
+  $('#activeFilters').onclick = function (e) {
+    var btn = e.target.closest('[data-clear]'); if (!btn) return
+    var k = btn.dataset.clear
+    if (k === 'all') {
+      S.onlyCurrentWs = false; S.projectFilter = null; S.sessionFilter = null
+      S.models.clear(); S.sources = new Set(S.enabled)
+      if (S.range === 'custom') S.range = 'today'
+      toast('已重置全部筛选')
+    } else if (k === 'ws') { S.onlyCurrentWs = false }
+    else if (k === 'proj') { S.projectFilter = null }
+    else if (k === 'sess') { S.sessionFilter = null }
+    else if (k === 'models') { S.models.clear() }
+    else if (k === 'src') { S.sources = new Set(S.enabled) }
+    else if (k === 'date') { S.range = 'today' }
+    fetchAndRender(false)
+  }
+  $('#ctxStrip').onclick = function (e) {
+    var wsBtn = e.target.closest('[data-open-ws]')
+    if (wsBtn) {
+      e.stopPropagation()
+      req('usage.workspace.open', { cwd: wsBtn.dataset.cwd, project: wsBtn.dataset.proj, branch: wsBtn.dataset.branch }).then(function (res) {
+        toast(res && res.ok ? '已切换到工作树：' + res.workspaceName : ((res && res.reason) || '未找到对应工作树'))
+      })
+      return
+    }
+    if (e.target.closest('#ctxToggle') && S.data) {
+      var cw = S.data.contextWater
+      var cur = S.ctxExpanded !== null ? S.ctxExpanded : Boolean(cw && cw.level !== 'normal')
+      S.ctxExpanded = !cur
+      U.renderOverview(S.data)
+    }
+  }
+  $('#cards').onclick = function (e) {
+    if (e.target.closest('#goUnpriced')) U.openSettings(true)
+  }
+  $('#compBar').onclick = function (e) {
+    var b = e.target.closest('[data-cm]'); if (!b || !S.data) return
+    S.compMode = b.dataset.cm === 'cost' ? 'cost' : 'tokens'
+    U.renderOverview(S.data)
+  }
   $('#vLive').onclick = function (e) {
+    if (e.target.closest('#liveSearch, #liveSort')) return
     var t = e.target.closest('#liveErr') || e.target
     if (t.id === 'liveErr') { S.liveOnlyAnom = !S.liveOnlyAnom; S.liveLimit = 60; return fetchAndRender(false) }
     if (t.id === 'liveMore') { S.liveLimit += 60; return fetchAndRender(false) }
     var r = e.target.closest('[data-id]'); if (r) U.openDetail(r.dataset.id, e.clientY - side.getBoundingClientRect().top)
   }
+  var liveSearchTimer = null
+  $('#vLive').addEventListener('input', function (e) {
+    if (e.target.id !== 'liveSearch') return
+    S.liveSearch = e.target.value
+    S.liveLimit = 60
+    clearTimeout(liveSearchTimer)
+    liveSearchTimer = setTimeout(function () { fetchAndRender(false) }, 180)
+  })
+  $('#vLive').addEventListener('change', function (e) {
+    if (e.target.id !== 'liveSort') return
+    S.liveSort = e.target.value
+    S.liveLimit = 60
+    fetchAndRender(false)
+  })
   $('#wideBtn').onclick = function () {
     S.forceWide = !S.forceWide
     syncWide()
@@ -801,28 +1069,77 @@
       fetchAndRender(false); toast(S.models.size ? '已筛选模型 ' + m : '已取消模型筛选')
     } else if (r.dataset.src) {
       S.sources = new Set([r.dataset.src]); S.tab = 'model'; fetchAndRender(false); toast('已下钻到 ' + SRC[r.dataset.src].name)
+    } else if (r.dataset.proj) {
+      var p = r.dataset.proj, br = r.dataset.branch || ''
+      var same = S.projectFilter && S.projectFilter.project === p && (S.projectFilter.branch || '') === br
+      S.projectFilter = same ? null : (br ? { project: p, branch: br } : { project: p })
+      fetchAndRender(false); toast(S.projectFilter ? '已筛选项目 ' + p + (br ? '/' + br : '') : '已取消项目筛选')
+    } else if (r.dataset.sess) {
+      S.sessionFilter = { source: r.dataset.sessSrc, session: r.dataset.sess, label: r.dataset.sessLabel || r.dataset.sess }
+      S.view = 'live'; S.liveLimit = 120
+      fetchAndRender(false); toast('已查看会话 ' + S.sessionFilter.label)
     }
   }
   $('#heat').onclick = function (e) {
     var d = e.target.dataset.day; if (!d) return
     S.range = 'custom'; S.from = S.to = Number(d); fetchAndRender(false); toast('查看 ' + isoDate(Number(d)))
   }
+  $('#legend').onclick = function (e) {
+    var btn = e.target.closest('[data-skey]'); if (!btn || !S.data) return
+    var k = btn.dataset.skey
+    if (S.hiddenSeries.has(k)) S.hiddenSeries.delete(k); else S.hiddenSeries.add(k)
+    var allKeys = (S.data.trend && S.data.trend.series || []).map(function (sr) { return sr.key })
+    if (allKeys.length && allKeys.every(function (x) { return S.hiddenSeries.has(x) })) S.hiddenSeries.clear()
+    U.renderTrendOnly(S.data)
+  }
+  $('#legend').ondblclick = function (e) {
+    var btn = e.target.closest('[data-skey]'); if (!btn || !S.data) return
+    var k = btn.dataset.skey
+    var allKeys = (S.data.trend && S.data.trend.series || []).map(function (sr) { return sr.key })
+    var others = allKeys.filter(function (x) { return x !== k })
+    var alreadySolo = others.length > 0 && others.every(function (x) { return S.hiddenSeries.has(x) }) && !S.hiddenSeries.has(k)
+    S.hiddenSeries = alreadySolo ? new Set() : new Set(others)
+    U.renderTrendOnly(S.data)
+  }
+  var clearChartHover = function () {
+    var ch = $('#chart')
+    ch.classList.remove('hovering')
+    ch.querySelectorAll('.bcol.act,.ldot.act').forEach(function (el) { el.classList.remove('act') })
+    tip.style.display = 'none'
+  }
+  $('#chart').addEventListener('click', function (e) {
+    var r = e.target.closest('[data-day]')
+    if (!r) return
+    var day = Number(r.dataset.day)
+    if (!day) return
+    S.range = 'custom'; S.from = S.to = day; clearChartHover()
+    fetchAndRender(false); toast('下钻到 ' + isoDate(day))
+  })
   $('#chart').addEventListener('mousemove', function (e) {
     var r = e.target.closest('[data-i]'), tr = S.data && S.data.trend
-    if (!r || !tr) { tip.style.display = 'none'; return }
-    var i = Number(r.dataset.i), t = tr.buckets[i], row = tr.grid[i] || []
-    var nonZero = row.filter(function (v) { return v > 0 })
+    if (!r || !tr) { clearChartHover(); return }
+    var ch = $('#chart'), i = Number(r.dataset.i), t = tr.buckets[i], row = tr.grid[i] || []
+    ch.classList.add('hovering')
+    var xh = $('#chartXhair')
+    if (xh && r.dataset.cx) { xh.setAttribute('x1', r.dataset.cx); xh.setAttribute('x2', r.dataset.cx) }
+    ch.querySelectorAll('.bcol.act,.ldot.act').forEach(function (el) { el.classList.remove('act') })
+    ch.querySelectorAll('[data-ci="' + i + '"]').forEach(function (el) { el.classList.add('act') })
+    var visRows = []
+    row.forEach(function (v, j) {
+      var sr = tr.series[j]
+      if (v && sr && !S.hiddenSeries.has(sr.key)) visRows.push([sr, v, j])
+    })
     var headVal = tr.mode === 'line'
-      ? (nonZero.length ? fmtMetric(nonZero.reduce(function (a, b) { return a + b }, 0) / nonZero.length) : '—')
-      : fmtMetric(row.reduce(function (x, y) { return x + y }, 0))
+      ? (visRows.length ? fmtMetric(visRows.reduce(function (a, b) { return a + b[1] }, 0) / visRows.length) : '—')
+      : fmtMetric(visRows.reduce(function (a, b) { return a + b[1] }, 0))
     var lbl = tr.stepMs === HOUR ? fmtDate(t) + ' ' + fmtTime(t) + '–' + fmtTime(t + HOUR) : isoDate(t)
     tip.innerHTML = '<div class="tr"><b>' + esc(lbl) + '</b><span class="mono-t">' + esc(headVal) + '</span></div>' +
-      row.map(function (v, j) { return v ? '<div class="tr"><span><i class="sw-dot" style="background:' + esc(tr.series[j].color) + '"></i>' + esc(tr.series[j].name) + '</span><span class="mono-t">' + esc(fmtMetric(v)) + '</span></div>' : '' }).join('')
-    var sr = side.getBoundingClientRect(), x = e.clientX - sr.left + 12
-    if (x > sr.width - 180) x = Math.max(8, e.clientX - sr.left - 180)
-    tip.style.left = x + 'px'; tip.style.top = (e.clientY - sr.top + 12) + 'px'; tip.style.display = 'block'
+      visRows.map(function (it) { return '<div class="tr"><span><i class="sw-dot" style="background:' + esc(U.resolveSeriesColor(it[0], it[2])) + '"></i>' + esc(it[0].name) + '</span><span class="mono-t">' + esc(fmtMetric(it[1])) + '</span></div>' }).join('')
+    var srRect = side.getBoundingClientRect(), x = e.clientX - srRect.left + 12
+    if (x > srRect.width - 180) x = Math.max(8, e.clientX - srRect.left - 180)
+    tip.style.left = x + 'px'; tip.style.top = (e.clientY - srRect.top + 12) + 'px'; tip.style.display = 'block'
   })
-  $('#chart').addEventListener('mouseleave', function () { tip.style.display = 'none' })
+  $('#chart').addEventListener('mouseleave', clearChartHover)
 })()
 
 ;(function () {
@@ -859,7 +1176,7 @@
     })
   }
 
-  $('#gear').onclick = U.openSettings
+  $('#gear').onclick = function () { U.openSettings(false) }
 
   $('#csv').onclick = function () {
     req('usage.export', {
@@ -889,7 +1206,10 @@
   }
   if (api && api.on) {
     api.on('theme', function (th) {
-      if (th && th.colorScheme) document.documentElement.classList.toggle('dark', th.colorScheme === 'dark')
+      if (th && th.colorScheme) {
+        document.documentElement.classList.toggle('dark', th.colorScheme === 'dark')
+        if (S.data) U.paint()
+      }
     })
     try {
       api.on('workspace.changed', function (ev) {

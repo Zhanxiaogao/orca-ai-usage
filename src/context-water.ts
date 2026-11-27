@@ -18,12 +18,14 @@ export type ActiveSessionContext = {
   title?: string
   project: string
   branch?: string
+  cwd?: string
   label: string
   ts: number
   contextTokens: number
 }
 
 export type ContextWaterReport = {
+  active: ActiveSessionContext[]
   top: ActiveSessionContext | null
   exceeded: ActiveSessionContext[]
   level: 'normal' | 'warning' | 'danger'
@@ -145,6 +147,7 @@ function scanAntigravityActiveSessions(
           title,
           project: wt.project,
           branch: wt.branch,
+          cwd,
           label: formatSessionLabel(wt.project, wt.branch, title, session),
           ts: rowTs,
           contextTokens: ctxTokens
@@ -199,6 +202,7 @@ export function evaluateContextWater(opts: {
       session: ev.session,
       project: ev.project,
       branch: ev.branch,
+      cwd: ev.cwd,
       label: `${SOURCE_META[ev.source].name} · ${formatSessionLabel(ev.project, ev.branch, undefined, ev.session)}`,
       ts: ev.ts,
       contextTokens: ctxTokens
@@ -216,7 +220,7 @@ export function evaluateContextWater(opts: {
       ? 'danger'
       : 'warning'
 
-  return { top, exceeded, level }
+  return { active, top, exceeded, level }
 }
 
 export function buildContextAlertTooltip(exceeded: ActiveSessionContext[], dangerK: number): string {

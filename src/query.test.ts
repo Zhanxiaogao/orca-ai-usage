@@ -146,4 +146,34 @@ test('executeQuery computes delta, hourly buckets, project branch breakdown, hea
   assert.equal(monthScoped.summary.requests, 1)
   assert.equal(monthScoped.prevSummary.requests, 1)
   assert.equal(monthScoped.activeWorkspace?.label, 'city/847-imei')
+  assert.ok(out.summary.inputCost >= 0 && out.summary.outputCost >= 0 && out.summary.reasoning === 150)
+  assert.ok(out.heatmap.streak >= 1 && out.heatmap.bestDay !== null)
+
+  // Project & session drill-down + live search/sort + configurable anomaly thresholds
+  const drilled = executeQuery(
+    evs,
+    { range: 'today', projectFilter: { project: 'city', branch: '847-imei' }, metric: 'tokens', groupBy: 'model', tab: 'session' },
+    DEFAULT_CONFIG,
+    undefined,
+    0,
+    now,
+    undefined,
+    now
+  )
+  assert.equal(drilled.summary.requests, 1)
+  assert.equal(drilled.breakdown[0].session, 'sess-1')
+
+  const liveFiltered = executeQuery(
+    evs,
+    { range: 'today', liveSearch: 'codex', liveSort: 'ctx', metric: 'tokens', groupBy: 'model', tab: 'model' },
+    { ...DEFAULT_CONFIG, anomCostUsd: 0.001, anomDurSec: 5 },
+    undefined,
+    0,
+    now,
+    undefined,
+    now
+  )
+  assert.equal(liveFiltered.live.total, 1)
+  assert.equal(liveFiltered.live.rows[0].id, 't2')
+  assert.ok(liveFiltered.live.rows[0].anomalies.includes('超慢'))
 })

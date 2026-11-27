@@ -3,6 +3,7 @@ import {
   ALL_SOURCES,
   type BreakdownItem,
   type BreakdownTab,
+  type ContextWaterSummary,
   type HeatmapData,
   type LiveItem,
   type MetricKind,
@@ -98,7 +99,9 @@ export function summarize(
 ): SummaryStats {
   const s: SummaryStats = {
     tokens: 0, cost: 0, requests: list.length, sessions: 0,
-    input: 0, cached: 0, cacheWrite: 0, output: 0, unpriced: 0, over200k: 0, saved: 0, hitRate: 0
+    input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0,
+    inputCost: 0, cachedCost: 0, cacheWriteCost: 0, outputCost: 0,
+    unpriced: 0, over200k: 0, saved: 0, hitRate: 0
   }
   const sessSet = new Set<string>()
   for (const e of list) {
@@ -107,10 +110,17 @@ export function summarize(
     s.cached += e.cached
     s.cacheWrite += e.cacheWrite
     s.output += e.output
+    s.reasoning += e.reasoning || 0
     sessSet.add(`${e.source}:${e.session}`)
-    const { cost, saved, price } = calcEventCost(e, customPrices, syncedCatalog)
+    const { cost, saved, price, parts } = calcEventCost(e, customPrices, syncedCatalog)
     if (cost === null) s.unpriced++
-    else s.cost += cost
+    else {
+      s.cost += cost
+      s.inputCost += parts.input
+      s.cachedCost += parts.cached
+      s.cacheWriteCost += parts.cacheWrite
+      s.outputCost += parts.output
+    }
     if (e.status === 'ok' && price?.over200k && e.input + e.cached + e.cacheWrite > 200_000) {
       s.over200k++
     }
@@ -146,11 +156,17 @@ export function computeSpeedStats(list: UsageEvent[]): SpeedStats {
   }
 }
 
-export function detectAnomalies(e: UsageEvent, cost: number | null, hasOver200kTier = false): string[] {
+export function detectAnomalies(
+  e: UsageEvent,
+  cost: number | null,
+  hasOver200kTier = false,
+  anomCostUsd = 0.5,
+  anomDurSec = 120
+): string[] {
   const out: string[] = []
   if (e.status !== 'ok') out.push(e.status)
-  if (cost !== null && cost > 0.5) out.push('高费用')
-  if ((e.durMs ?? 0) >= 120_000) out.push('超慢')
+  if (anomCostUsd > 0 && cost !== null && cost > anomCostUsd) out.push('高费用')
+  if (anomDurSec > 0 && (e.durMs ?? 0) >= anomDurSec * 1000) out.push('超慢')
   if (hasOver200kTier && e.input + e.cached + e.cacheWrite > 200_000) out.push('>200k 高价档')
   return out
 }
@@ -211,7 +227,8 @@ export function executeQuery(
   updatedAt = Date.now(),
   hasNewFn?: (id: string) => boolean,
   now = Date.now(),
-  wsScope: WorkspaceScope | null = null
+  wsScope: WorkspaceScope | null = null,
+  contextWater?: ContextWaterSummary
 ): UsageQueryOutput {
   const range = rawInput.range || 'today'
   const metric = rawInput.metric || 'tokens'
@@ -227,9 +244,17 @@ export function executeQuery(
     prevB = Math.min(a, prevA + (b - a))
   }
 
-  const scoped = rawInput.onlyCurrentWorkspace && wsScope
+  let scoped = rawInput.onlyCurrentWorkspace && wsScope
     ? events.filter((e) => matchesWorkspace(e, wsScope))
     : events
+  if (rawInput.projectFilter?.project) {
+    const pf = rawInput.projectFilter
+    scoped = scoped.filter((e) => e.project === pf.project && (!pf.branch || (e.branch || '') === pf.branch))
+  }
+  if (rawInput.sessionFilter?.session) {
+    const sf = rawInput.sessionFilter
+    scoped = scoped.filter((e) => e.source === sf.source && e.session === sf.session)
+  }
 
   const enabled = new Set<SourceId>(config.enabledSources)
   const selSrc = new Set<SourceId>(
@@ -246,6 +271,8 @@ export function executeQuery(
   const breakdown = buildBreakdown(curList, tab, metric, config.customPrices, syncedCatalog)
   const heatmap = buildHeatmap(scoped, enabled, selSrc, selMod, metric, config.customPrices, syncedCatalog, now)
 
+  const anomCost = config.anomCostUsd ?? 0.5
+  const anomDur = config.anomDurSec ?? 120
   const liveAll: LiveItem[] = curList
     .slice()
     .reverse()
@@ -259,11 +286,30 @@ export function executeQuery(
         priceInfo: price,
         speed: calcEventSpeed(e),
         hitRate,
-        anomalies: detectAnomalies(e, cost, Boolean(price?.over200k))
+        anomalies: detectAnomalies(e, cost, Boolean(price?.over200k), anomCost, anomDur)
       }
     })
   const anomCount = liveAll.filter((r) => r.anomalies.length > 0).length
-  const filteredLive = rawInput.liveOnlyAnom ? liveAll.filter((r) => r.anomalies.length > 0) : liveAll
+  let filteredLive = rawInput.liveOnlyAnom ? liveAll.filter((r) => r.anomalies.length > 0) : liveAll
+  const kw = String(rawInput.liveSearch || '').trim().toLowerCase()
+  if (kw) {
+    filteredLive = filteredLive.filter((r) =>
+      r.model.toLowerCase().includes(kw) ||
+      (r.reqModel || '').toLowerCase().includes(kw) ||
+      r.project.toLowerCase().includes(kw) ||
+      (r.branch || '').toLowerCase().includes(kw) ||
+      r.session.toLowerCase().includes(kw) ||
+      r.status.toLowerCase().includes(kw)
+    )
+  }
+  const sortBy = rawInput.liveSort || 'time'
+  if (sortBy !== 'time') {
+    filteredLive = filteredLive.slice().sort((x, y) => {
+      if (sortBy === 'cost') return (y.cost ?? -1) - (x.cost ?? -1) || y.ts - x.ts
+      if (sortBy === 'dur') return (y.durMs ?? -1) - (x.durMs ?? -1) || y.ts - x.ts
+      return (y.input + y.cached + y.cacheWrite) - (x.input + x.cached + x.cacheWrite) || y.ts - x.ts
+    })
+  }
   const limit = Math.max(10, Number(rawInput.liveLimit || 60))
 
   return {
@@ -283,6 +329,7 @@ export function executeQuery(
       hasMore: filteredLive.length > limit
     },
     activeWorkspace: wsScope,
+    contextWater,
     config,
     pricesSyncedAt
   }

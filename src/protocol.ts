@@ -6,6 +6,7 @@ export type BreakdownTab = 'model' | 'source' | 'project' | 'session'
 export type CurrencyCode = 'USD' | 'CNY'
 export type StatusBarMode = 'both' | 'tokens' | 'cost' | 'hide'
 export type DefaultViewMode = 'overview' | 'live'
+export type LiveSortKind = 'time' | 'cost' | 'dur' | 'ctx'
 
 export const ALL_SOURCES: readonly SourceId[] = ['claude', 'codex', 'antigravity', 'gemini']
 
@@ -52,6 +53,11 @@ export type UsageConfig = {
   refreshSec: number
   contextWarnK: number
   contextDangerK: number
+  dailyBudgetUsd: number
+  monthlyBudgetUsd: number
+  monthlySubUsd: number
+  anomCostUsd: number
+  anomDurSec: number
   customPrices: Record<string, PriceTier>
 }
 
@@ -64,7 +70,32 @@ export const DEFAULT_CONFIG: UsageConfig = {
   refreshSec: 60,
   contextWarnK: 400,
   contextDangerK: 500,
+  dailyBudgetUsd: 0,
+  monthlyBudgetUsd: 0,
+  monthlySubUsd: 0,
+  anomCostUsd: 0.5,
+  anomDurSec: 120,
   customPrices: {}
+}
+
+export type ActiveContextItem = {
+  key: string
+  source: SourceId
+  session: string
+  title?: string
+  project: string
+  branch?: string
+  cwd?: string
+  label: string
+  ts: number
+  contextTokens: number
+}
+
+export type ContextWaterSummary = {
+  active: ActiveContextItem[]
+  level: 'normal' | 'warning' | 'danger'
+  warnK: number
+  dangerK: number
 }
 
 export type WorkspaceScope = {
@@ -81,11 +112,15 @@ export type UsageQueryInput = {
   sources?: SourceId[]
   models?: string[]
   onlyCurrentWorkspace?: boolean
+  projectFilter?: { project: string; branch?: string } | null
+  sessionFilter?: { source: SourceId; session: string } | null
   metric: MetricKind
   groupBy: TrendGroupBy
   tab: BreakdownTab
   liveLimit?: number
   liveOnlyAnom?: boolean
+  liveSort?: LiveSortKind
+  liveSearch?: string
 }
 
 export type SummaryStats = {
@@ -97,6 +132,11 @@ export type SummaryStats = {
   cached: number
   cacheWrite: number
   output: number
+  reasoning: number
+  inputCost: number
+  cachedCost: number
+  cacheWriteCost: number
+  outputCost: number
   unpriced: number
   over200k: number
   saved: number
@@ -124,6 +164,7 @@ export type BreakdownItem = {
   project?: string
   branch?: string
   cwd?: string
+  session?: string
   sub: string
   value: number
   pct: number
@@ -148,6 +189,8 @@ export type HeatmapData = {
   today: number
   days: HeatmapCell[]
   total: number
+  streak: number
+  bestDay: { day: number; value: number } | null
 }
 
 export type LiveItem = UsageEvent & {
@@ -170,6 +213,7 @@ export type UsageQueryOutput = {
   heatmap: HeatmapData
   live: { total: number; anomCount: number; rows: LiveItem[]; hasMore: boolean }
   activeWorkspace: WorkspaceScope | null
+  contextWater?: ContextWaterSummary
   config: UsageConfig
   pricesSyncedAt: number
 }

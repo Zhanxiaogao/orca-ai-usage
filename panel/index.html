@@ -7,6 +7,16 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <svg class="svg-defs" width="0" height="0" aria-hidden="true">
+    <defs>
+      <linearGradient id="agy-brand-grad" gradientUnits="userSpaceOnUse" x1="2.4" y1="19.5" x2="21.4" y2="19.5">
+        <stop offset="0%" stop-color="#4285F4"/>
+        <stop offset="38%" stop-color="#38BDF8"/>
+        <stop offset="66%" stop-color="#FBBC04"/>
+        <stop offset="100%" stop-color="#EA4335"/>
+      </linearGradient>
+    </defs>
+  </svg>
   <main class="side" id="side">
     <header class="ph">
       <span class="brand-mark" id="brandMark"></span>
@@ -30,29 +40,39 @@
     </header>
 
     <div class="body">
-      <div class="seg range-seg" id="rangeSeg">
-        <button data-r="today" class="on">今天</button>
-        <button data-r="yesterday">昨天</button>
-        <button data-r="7d">7天</button>
-        <button data-r="month">本月</button>
-        <button data-r="30d">30天</button>
-        <button data-r="custom">自定义</button>
-      </div>
+      <div class="top-controls">
+        <div class="seg range-seg" id="rangeSeg">
+          <button data-r="today" class="on">今天</button>
+          <button data-r="yesterday">昨天</button>
+          <button data-r="7d">7天</button>
+          <button data-r="month">本月</button>
+          <button data-r="30d">30天</button>
+          <button data-r="custom" id="customBtn">自定义</button>
+        </div>
 
-      <div class="vswitch" id="viewTabs">
-        <button data-v="overview" class="on" id="vtOverview">概览</button>
-        <button data-v="live" id="vtLive">实时明细</button>
-      </div>
+        <div class="ctrl-row">
+          <div class="vswitch" id="viewTabs">
+            <button data-v="overview" class="on" id="vtOverview">概览</button>
+            <button data-v="live" id="vtLive">实时</button>
+          </div>
+          <div class="ctrl-right">
+            <button class="sel" id="wsBtn"></button>
+            <button class="sel" id="modelBtn"></button>
+          </div>
+        </div>
 
-      <div class="chips" id="chips"></div>
-      <div class="frow">
-        <button class="sel" id="wsBtn"></button>
-        <button class="sel" id="modelBtn"></button>
-        <span class="fsum" id="fsum"></span>
+        <div class="chips-row">
+          <div class="chips" id="chips"></div>
+          <span class="fsum" id="fsum"></span>
+        </div>
+
+        <div class="afbar" id="activeFilters" style="display:none"></div>
       </div>
 
       <div class="view" id="vOverview">
+        <div class="card ctx-card" id="ctxStrip" style="display:none"></div>
         <div class="cards" id="cards"></div>
+        <div class="card comp-card" id="compBar" style="display:none"></div>
         <div class="card speed-card" id="speedStrip"></div>
         <div class="card">
           <div class="chd">
@@ -84,8 +104,8 @@
 
         <div class="card">
           <div class="chd"><b class="sec-title">近 26 周活跃度</b><span class="grow"></span><span class="muted num" id="heatSum"></span></div>
-          <div class="heat" id="heat"></div>
-          <div class="hleg">点击某天查看 · 少<i class="hc"></i><i class="hc l1"></i><i class="hc l2"></i><i class="hc l3"></i><i class="hc l4"></i>多</div>
+          <div class="heat-wrap" id="heat"></div>
+          <div class="hleg"><span id="heatHint" class="grow muted"></span>少<i class="hc"></i><i class="hc l1"></i><i class="hc l2"></i><i class="hc l3"></i><i class="hc l4"></i>多</div>
         </div>
       </div>
 

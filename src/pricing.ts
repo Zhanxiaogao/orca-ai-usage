@@ -99,25 +99,35 @@ export function resolveModelPrice(
   return fromSynced || fromBuiltin || null
 }
 
+export type CostParts = {
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+}
+
+const ZERO_PARTS: CostParts = { input: 0, cached: 0, cacheWrite: 0, output: 0 }
+
 export function calcEventCost(
   ev: UsageEvent,
   customPrices: Record<string, PriceTier>,
   syncedCatalog?: PriceCatalog
-): { cost: number | null; saved: number; price: ResolvedPrice | null } {
+): { cost: number | null; saved: number; price: ResolvedPrice | null; parts: CostParts } {
   const price = resolveModelPrice(ev.model, customPrices, syncedCatalog)
-  if (ev.status !== 'ok') return { cost: 0, saved: 0, price }
-  if (!price) return { cost: null, saved: 0, price: null }
+  if (ev.status !== 'ok') return { cost: 0, saved: 0, price, parts: ZERO_PARTS }
+  if (!price) return { cost: null, saved: 0, price: null, parts: ZERO_PARTS }
 
   const totalPrompt = ev.input + ev.cached + ev.cacheWrite
   const tier: PriceTier = totalPrompt > 200_000 && price.over200k ? price.over200k : price
-  const cost =
-    (ev.input * tier.input +
-      ev.output * tier.output +
-      ev.cached * tier.cacheRead +
-      ev.cacheWrite * tier.cacheWrite) /
-    1_000_000
+  const parts: CostParts = {
+    input: (ev.input * tier.input) / 1_000_000,
+    output: (ev.output * tier.output) / 1_000_000,
+    cached: (ev.cached * tier.cacheRead) / 1_000_000,
+    cacheWrite: (ev.cacheWrite * tier.cacheWrite) / 1_000_000
+  }
+  const cost = parts.input + parts.output + parts.cached + parts.cacheWrite
   const saved = Math.max(0, (ev.cached * (tier.input - tier.cacheRead)) / 1_000_000)
-  return { cost, saved, price }
+  return { cost, saved, price, parts }
 }
 
 export async function fetchModelsDevCatalog(url = 'https://models.dev/api.json'): Promise<PriceCatalog> {

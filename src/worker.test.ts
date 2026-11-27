@@ -117,11 +117,19 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
       usdToCny: 7.3,
       statusBar: 'both',
       defaultView: 'live',
-      refreshSec: 45
+      refreshSec: 45,
+      dailyBudgetUsd: 20,
+      monthlyBudgetUsd: 300,
+      monthlySubUsd: 200,
+      anomCostUsd: 1.2,
+      anomDurSec: 90
     })
     assert.equal(snap.config.currency, 'CNY')
     assert.equal(snap.config.defaultView, 'live')
     assert.equal(snap.config.refreshSec, 45)
+    assert.equal(snap.config.dailyBudgetUsd, 20)
+    assert.equal(snap.config.monthlySubUsd, 200)
+    assert.equal(snap.config.anomDurSec, 90)
 
     const csvOut = await worker.request('usage.export', { range: 'today' })
     assert.equal(csvOut.count, 2)
@@ -184,6 +192,14 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     const dangerAlert = (host.callsOf('statusBar.update') as typeof sbCalls).filter((c) => c.id === 'context-alert').pop()
     assert.equal(dangerAlert?.visible, true)
     assert.equal(dangerAlert?.tone, 'danger')
+
+    const qCtx = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'model', tab: 'model' })
+    assert.equal(qCtx.contextWater?.level, 'danger')
+    assert.ok((qCtx.contextWater?.active.length || 0) >= 1)
+
+    await worker.request('usage.config.set', { statusBar: 'tokens' })
+    const tokSb = (host.callsOf('statusBar.update') as typeof sbCalls).filter((c) => c.id === 'today').pop()
+    assert.ok(tokSb?.text?.includes('tok/s'))
 
     const openRes = await worker.request('usage.workspace.open', {
       cwd: '/Users/demo/orca/projects/plugin-usage/src',

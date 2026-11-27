@@ -189,6 +189,7 @@ export function buildBreakdown(
         project: lastWithCwd.project,
         branch: lastWithCwd.branch,
         cwd: lastWithCwd.cwd,
+        session: first.session,
         sub: `${SOURCE_META[first.source].name} · ${latest.model} · ${fmtShortDateTime(latest.ts)} · ${gList.length} 次`,
         value: val, pct, cost: s.cost, requests: s.requests, sessions: 1, p50Speed, source: first.source
       })
@@ -244,6 +245,7 @@ export function buildHeatmap(
   const maxVal = Math.max(1, ...byDay.values())
   const days: HeatmapCell[] = []
   let total = 0
+  let bestDay: { day: number; value: number } | null = null
   for (let w = 0; w < 26; w++) {
     for (let d = 0; d < 7; d++) {
       const day = startOfLocalDay(startDay + (w * 7 + d) * DAY_MS + 2 * HOUR_MS)
@@ -253,10 +255,19 @@ export function buildHeatmap(
       }
       const val = byDay.get(day) || 0
       total += val
+      if (val > 0 && (!bestDay || val > bestDay.value)) bestDay = { day, value: val }
       const level = (val > 0 ? Math.min(4, Math.ceil((val / maxVal) * 4)) : 0) as 0 | 1 | 2 | 3 | 4
       days.push({ day, value: val, level })
     }
   }
+  const activePast = days.filter((c) => !c.future)
+  let streak = 0
+  let idx = activePast.length - 1
+  if (idx >= 0 && activePast[idx].value === 0) idx--
+  while (idx >= 0 && activePast[idx].value > 0) {
+    streak++
+    idx--
+  }
   if (speedByDay) total = allSpeeds.length ? Math.round(median(allSpeeds)) : 0
-  return { startDay, today: t0, days, total }
+  return { startDay, today: t0, days, total, streak, bestDay }
 }

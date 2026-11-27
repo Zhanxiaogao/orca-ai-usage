@@ -160,7 +160,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
 
     const rawText =
       cfg.statusBar === 'tokens'
-        ? fmtTok(s.tokens)
+        ? `${fmtTok(s.tokens)}${speedSuffix}`
         : cfg.statusBar === 'cost'
           ? `${fmtCost(s.cost, cfg)}${speedSuffix}`
           : `${fmtTok(s.tokens)} · ${fmtCost(s.cost, cfg)}${speedSuffix}`
@@ -343,8 +343,21 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   orca.panels.handle('usage.query', async (input) => {
     await ready
     const wsScope = await resolveFocusedWorkspace()
+    const allEvs = store.events()
+    const enabledSet = new Set<SourceId>(store.config.enabledSources)
+    const resolveWorktree = createWorktreeResolver(historyPath)
+    const warnK = store.config.contextWarnK || 400
+    const dangerK = store.config.contextDangerK || 500
+    const cw = evaluateContextWater({
+      events: allEvs,
+      enabledSources: enabledSet,
+      homeDir,
+      resolveWorktree,
+      warnK,
+      dangerK
+    })
     const out = executeQuery(
-      store.events(),
+      allEvs,
       input || {},
       store.config,
       store.syncedPrices,
@@ -352,7 +365,8 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       store.updatedAt,
       (id) => store.hasNew(id),
       Date.now(),
-      wsScope
+      wsScope,
+      { active: cw.active.slice(0, 6), level: cw.level, warnK, dangerK }
     )
     store.clearNewMarks()
     return cleanJson(out)
@@ -393,6 +407,10 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
         : store.config.defaultView || 'overview'
     const nextRefresh =
       patch?.refreshSec != null ? normalizeRefreshSec(patch.refreshSec, store.config.refreshSec) : store.config.refreshSec
+    const nonNeg = (v: unknown, fb: number): number => {
+      const n = Number(v)
+      return Number.isFinite(n) && n >= 0 ? n : fb
+    }
     store.config = {
       ...store.config,
       ...patch,
@@ -402,6 +420,11 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       refreshSec: nextRefresh,
       contextWarnK: nextWarnK,
       contextDangerK: nextDangerK,
+      dailyBudgetUsd: patch?.dailyBudgetUsd != null ? nonNeg(patch.dailyBudgetUsd, store.config.dailyBudgetUsd) : store.config.dailyBudgetUsd,
+      monthlyBudgetUsd: patch?.monthlyBudgetUsd != null ? nonNeg(patch.monthlyBudgetUsd, store.config.monthlyBudgetUsd) : store.config.monthlyBudgetUsd,
+      monthlySubUsd: patch?.monthlySubUsd != null ? nonNeg(patch.monthlySubUsd, store.config.monthlySubUsd) : store.config.monthlySubUsd,
+      anomCostUsd: patch?.anomCostUsd != null ? nonNeg(patch.anomCostUsd, store.config.anomCostUsd) : store.config.anomCostUsd,
+      anomDurSec: patch?.anomDurSec != null ? nonNeg(patch.anomDurSec, store.config.anomDurSec) : store.config.anomDurSec,
       customPrices: patch?.customPrices ? { ...patch.customPrices } : store.config.customPrices
     }
     if (
