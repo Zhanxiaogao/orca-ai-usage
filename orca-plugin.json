@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "ai-usage",
   "name": "AI 用量",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "execution": "trusted-worker",
   "description": "统计本机 Claude Code、Codex、Antigravity 与 Gemini CLI 的 Token 用量、估算费用与生成速度。",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.259"
   },
   "pluginApi": 1,
   "main": "src/worker.ts",
@@ -75,6 +75,14 @@
         "tooltip": "活跃会话上下文水位预警",
         "command": "ai-usage.openPanel"
       }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
     ]
   },
   "capabilities": [
@@ -89,6 +97,12 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
     }
   ]
 }

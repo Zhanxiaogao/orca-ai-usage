@@ -266,7 +266,7 @@
       return '<div class="ctx-item"><div class="ctx-top"><span class="mini-b" style="--c:' + src.color + '">' + I.brand(it.source) + '</span>' +
         '<span class="ctx-lbl" title="' + esc(it.title || it.label) + '">' + esc(it.label) + '</span>' +
         '<span class="ctx-val">' + esc(fmtK(it.contextTokens)) + '</span>' +
-        '<button type="button" class="ws-btn" data-open-ws="1" data-cwd="' + esc(it.cwd || '') + '" data-proj="' + esc(it.project || '') + '" data-branch="' + esc(it.branch || '') + '" title="跳转到对应工作树">' + I.ui('external') + '</button></div>' +
+        '<button type="button" class="ws-btn" data-open-ws="1" data-tid="' + esc(it.terminalId || '') + '" data-sess="' + esc(it.session || '') + '" data-cwd="' + esc(it.cwd || '') + '" data-proj="' + esc(it.project || '') + '" data-branch="' + esc(it.branch || '') + '" title="' + (it.terminalId ? '聚焦到会话终端' : '跳转到对应工作树') + '">' + I.ui('external') + '</button></div>' +
         '<div class="ctx-track" title="标线：200k 阶梯价 / ' + warnK + 'k 预警"><div class="ctx-fill' + tone + '" style="width:' + pct.toFixed(1) + '%"></div>' +
         '<i class="ctx-mark" style="left:' + m200.toFixed(1) + '%"></i><i class="ctx-mark" style="left:' + mWarn.toFixed(1) + '%"></i></div></div>'
     }).join('')
@@ -387,10 +387,12 @@
           : S.tab === 'project' ? 'data-proj="' + esc(g.project || g.name) + '" data-branch="' + esc(g.branch || '') + '"'
             : 'data-sess="' + esc(g.session || g.key.split(':').slice(1).join(':')) + '" data-sess-src="' + esc(g.source || '') + '" data-sess-label="' + esc(g.name) + '"'
       var branchHtml = g.branch ? ' <span class="bpill">' + I.ui('branch') + esc(g.branch) + '</span>' : ''
+      var runHtml = g.running ? '<i class="run-dot" title="会话运行中"></i>' : ''
+      var jumpTitle = g.terminalId ? '聚焦到运行中的会话终端' : '跳转到对应工作树'
       var jumpHtml = (S.tab === 'session' || S.tab === 'project')
-        ? ' <button type="button" class="ws-btn" data-open-ws="1" data-cwd="' + esc(g.cwd || '') + '" data-proj="' + esc(g.project || '') + '" data-branch="' + esc(g.branch || '') + '" title="跳转到对应工作树" aria-label="跳转到对应工作树">' + I.ui('external') + '</button>'
+        ? ' <button type="button" class="ws-btn" data-open-ws="1" data-tid="' + esc(g.terminalId || '') + '" data-sess="' + esc(g.session || '') + '" data-cwd="' + esc(g.cwd || '') + '" data-proj="' + esc(g.project || '') + '" data-branch="' + esc(g.branch || '') + '" title="' + jumpTitle + '" aria-label="' + jumpTitle + '">' + I.ui('external') + '</button>'
         : ''
-      var titleHtml = '<span>' + esc(g.name) + '</span>' + branchHtml + jumpHtml
+      var titleHtml = runHtml + '<span>' + esc(g.name) + '</span>' + branchHtml + jumpHtml
       var subText = g.sub + (S.tab === 'project' ? ' · ' + fmtCost(g.cost) : '')
       return '<div class="row" ' + attr + '><span class="rico" style="--rc:' + col + '">' + icoHtml + '</span>' +
         '<div class="rc"><div class="rt"><span class="rn">' + titleHtml + '</span><span class="rv">' + esc(fmtMetric(g.value)) + '</span></div>' +
@@ -522,7 +524,7 @@
       kv('速度', e.speed != null ? Math.round(e.speed) + ' tok/s' : '—') +
       kv('状态', st) +
       '<div style="display:flex;justify-content:flex-end;gap:6px;margin-top:10px">' +
-      '<button class="btn" data-open-ws data-cwd="' + esc(e.cwd || '') + '" data-proj="' + esc(e.project || '') + '" data-branch="' + esc(e.branch || '') + '">打开工作树</button>' +
+      '<button class="btn" data-open-ws data-sess="' + esc(e.session || '') + '" data-cwd="' + esc(e.cwd || '') + '" data-proj="' + esc(e.project || '') + '" data-branch="' + esc(e.branch || '') + '">打开会话 / 工作树</button>' +
       '<button class="btn" data-edit-price="' + esc(e.model) + '">自定义单价</button><button class="btn pri" data-close>关闭</button></div>',
       clickY - 30
     )
@@ -841,9 +843,14 @@
     if (t.id === 'mclear') { S.models.clear(); fetchAndRender(false); U.renderModelList($('#mq') ? $('#mq').value : ''); return }
     var ows = t.closest('[data-open-ws]')
     if (ows) {
-      req('usage.workspace.open', { cwd: ows.dataset.cwd, project: ows.dataset.proj, branch: ows.dataset.branch }).then(function (res) {
-        if (res && res.ok) { closePop(); toast('已切换到工作树：' + res.workspaceName) }
-        else toast((res && res.reason) || '未找到对应工作树')
+      req('usage.workspace.open', {
+        cwd: ows.dataset.cwd, project: ows.dataset.proj, branch: ows.dataset.branch,
+        terminalId: ows.dataset.tid || '', session: ows.dataset.sess || ''
+      }).then(function (res) {
+        if (res && res.ok) {
+          closePop()
+          toast((res.focusedTerminal ? '已聚焦到会话终端：' : '已切换到工作树：') + res.workspaceName)
+        } else toast((res && res.reason) || '未找到对应工作树')
       })
       return
     }
@@ -1008,8 +1015,11 @@
     var wsBtn = e.target.closest('[data-open-ws]')
     if (wsBtn) {
       e.stopPropagation()
-      req('usage.workspace.open', { cwd: wsBtn.dataset.cwd, project: wsBtn.dataset.proj, branch: wsBtn.dataset.branch }).then(function (res) {
-        toast(res && res.ok ? '已切换到工作树：' + res.workspaceName : ((res && res.reason) || '未找到对应工作树'))
+      req('usage.workspace.open', {
+        cwd: wsBtn.dataset.cwd, project: wsBtn.dataset.proj, branch: wsBtn.dataset.branch,
+        terminalId: wsBtn.dataset.tid || '', session: wsBtn.dataset.sess || ''
+      }).then(function (res) {
+        toast(res && res.ok ? (res.focusedTerminal ? '已聚焦到会话终端：' : '已切换到工作树：') + res.workspaceName : ((res && res.reason) || '未找到对应工作树'))
       })
       return
     }
@@ -1058,8 +1068,11 @@
     var wsBtn = e.target.closest('[data-open-ws]')
     if (wsBtn) {
       e.stopPropagation()
-      req('usage.workspace.open', { cwd: wsBtn.dataset.cwd, project: wsBtn.dataset.proj, branch: wsBtn.dataset.branch }).then(function (res) {
-        toast(res && res.ok ? '已切换到工作树：' + res.workspaceName : ((res && res.reason) || '未找到对应工作树'))
+      req('usage.workspace.open', {
+        cwd: wsBtn.dataset.cwd, project: wsBtn.dataset.proj, branch: wsBtn.dataset.branch,
+        terminalId: wsBtn.dataset.tid || '', session: wsBtn.dataset.sess || ''
+      }).then(function (res) {
+        toast(res && res.ok ? (res.focusedTerminal ? '已聚焦到会话终端：' : '已切换到工作树：') + res.workspaceName : ((res && res.reason) || '未找到对应工作树'))
       })
       return
     }

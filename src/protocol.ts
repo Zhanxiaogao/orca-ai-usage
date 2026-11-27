@@ -86,6 +86,8 @@ export type ActiveContextItem = {
   project: string
   branch?: string
   cwd?: string
+  terminalId?: string
+  running?: boolean
   label: string
   ts: number
   contextTokens: number
@@ -165,6 +167,8 @@ export type BreakdownItem = {
   branch?: string
   cwd?: string
   session?: string
+  terminalId?: string
+  running?: boolean
   sub: string
   value: number
   pct: number
@@ -270,8 +274,8 @@ declare module 'orca' {
     'usage.config.set': { input: Partial<UsageConfig>; output: ConfigSnapshot }
     'usage.prices.sync': { input?: Record<string, never>; output: { syncedCount: number; syncedAt: number; snapshot: ConfigSnapshot } }
     'usage.workspace.open': {
-      input: { cwd?: string; project?: string; branch?: string }
-      output: { ok: boolean; workspaceName?: string; reason?: string }
+      input: { cwd?: string; project?: string; branch?: string; terminalId?: string; session?: string }
+      output: { ok: boolean; workspaceName?: string; focusedTerminal?: boolean; reason?: string }
     }
   }
   interface PluginPanelEvents {

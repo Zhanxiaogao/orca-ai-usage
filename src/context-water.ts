@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { readAntigravityDb } from './adapters/antigravity-db.ts'
 import { defaultHomeDir, parseIsoMs } from './adapters/types.ts'
+import { isPathInside, normFsPath, sessionPrefix, type OrcaAgentSnapshot } from './orca-agents.ts'
 import { SOURCE_META } from './query.ts'
 import type { SourceId, UsageEvent } from './protocol.ts'
 import type { WorktreeResolver } from './worktree.ts'
@@ -19,6 +20,8 @@ export type ActiveSessionContext = {
   project: string
   branch?: string
   cwd?: string
+  terminalId?: string
+  running?: boolean
   label: string
   ts: number
   contextTokens: number
@@ -178,6 +181,7 @@ export function evaluateContextWater(opts: {
   warnK: number
   dangerK: number
   now?: number
+  agentSnapshot?: OrcaAgentSnapshot | null
 }): ContextWaterReport {
   const now = opts.now ?? Date.now()
   const cutoff = now - ACTIVE_CONTEXT_WINDOW_MS
@@ -209,7 +213,24 @@ export function evaluateContextWater(opts: {
     })
   }
 
-  const active = [...bySession.values()].sort((a, b) => b.contextTokens - a.contextTokens || b.ts - a.ts)
+  const snap = opts.agentSnapshot
+  const filtered: ActiveSessionContext[] = []
+  for (const item of bySession.values()) {
+    const pfx = sessionPrefix(item.session)
+    const live = snap?.runningByPrefix.get(pfx)
+    if (live) {
+      filtered.push({ ...item, terminalId: live.terminalId, running: true })
+      continue
+    }
+    if (snap?.closedPrefixes.has(pfx)) continue
+    if (snap?.emptyWorkspacePaths.length && item.cwd) {
+      const nc = normFsPath(item.cwd)
+      if (snap.emptyWorkspacePaths.some((wp) => isPathInside(nc, wp))) continue
+    }
+    filtered.push(item)
+  }
+
+  const active = filtered.sort((a, b) => b.contextTokens - a.contextTokens || b.ts - a.ts)
   const top = active[0] || null
   const warnTokens = Math.max(1, opts.warnK) * 1000
   const dangerTokens = Math.max(opts.warnK, opts.dangerK) * 1000

@@ -4,6 +4,7 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { ADAPTERS, ADAPTER_MAP } from './adapters/index.ts'
 import { defaultHomeDir } from './adapters/types.ts'
 import { buildContextAlertTooltip, evaluateContextWater, fmtContextK } from './context-water.ts'
+import { queryOrcaAgentState, sessionPrefix } from './orca-agents.ts'
 import { fetchModelsDevCatalog, resolveModelPrice } from './pricing.ts'
 import {
   ALL_SOURCES,
@@ -65,8 +66,13 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   let statusTimer: ReturnType<typeof setInterval> | null = null
   let refreshTimer: ReturnType<typeof setInterval> | null = null
   let bootTimeout: ReturnType<typeof setTimeout> | null = null
+  let eventTimer: ReturnType<typeof setTimeout> | null = null
   let settingsSub: Disposable | null = null
   let cmdSub: Disposable | null = null
+  let agentEvSub: Disposable | null = null
+  let wsEvSub: Disposable | null = null
+  const seenRunning = new Set<string>()
+  let statusSeq = 0
   let syncingSettings = false
   let stopped = false
 
@@ -105,8 +111,11 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     }
   }
 
-  const updateStatusBar = (): void => {
+  const updateStatusBar = async (): Promise<void> => {
     if (stopped || !orca.host.has('statusBar.update')) return
+    const seq = ++statusSeq
+    const agentSnapshot = await queryOrcaAgentState(orca, seenRunning)
+    if (stopped || seq !== statusSeq) return
     const cfg = store.config
     const enabled = new Set<SourceId>(cfg.enabledSources)
     const allEvs = store.events()
@@ -117,7 +126,8 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       homeDir,
       resolveWorktree,
       warnK: cfg.contextWarnK || 400,
-      dangerK: cfg.contextDangerK || 500
+      dangerK: cfg.contextDangerK || 500,
+      agentSnapshot
     })
 
     if (ctxWater.level === 'normal' || !ctxWater.top) {
@@ -188,14 +198,32 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       (err) => orca.log(`load failed: ${err instanceof Error ? err.message : String(err)}`)
     )
 
+  const scheduleEventRefresh = (): void => {
+    if (stopped) return
+    if (eventTimer) clearTimeout(eventTimer)
+    eventTimer = setTimeout(() => {
+      eventTimer = null
+      if (stopped) return
+      void updateStatusBar().then(() => safePost(0))
+    }, 400)
+    eventTimer.unref?.()
+  }
+
+  try {
+    agentEvSub = orca.events.on('agent.status.changed', scheduleEventRefresh)
+    wsEvSub = orca.events.on('workspace.changed', scheduleEventRefresh)
+  } catch {
+    // Ignore when mock or older host lacks event subscriptions
+  }
+
   try {
     settingsSub = orca.settings.onDidChange((change) => {
       if (stopped || syncingSettings) return
-      void syncFromHostSettings(change?.key === 'refreshSec').then((changed) => {
+      void syncFromHostSettings(change?.key === 'refreshSec').then(async (changed) => {
         if (!changed || stopped) return
-        void store.saveConfig(orca.storage)
+        await store.saveConfig(orca.storage)
         scheduleRefreshTimer()
-        updateStatusBar()
+        await updateStatusBar()
         safePost(0)
       })
     })
@@ -243,7 +271,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
         }
         store.updatedAt = Date.now()
         if (totalChanged > 0) await store.saveEventsAndCursors()
-        updateStatusBar()
+        await updateStatusBar()
         if (notifyPanel) safePost(added)
         return { added, updatedAt: store.updatedAt }
       } catch (err) {
@@ -342,7 +370,10 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
 
   orca.panels.handle('usage.query', async (input) => {
     await ready
-    const wsScope = await resolveFocusedWorkspace()
+    const [wsScope, agentSnap] = await Promise.all([
+      resolveFocusedWorkspace(),
+      queryOrcaAgentState(orca, seenRunning)
+    ])
     const allEvs = store.events()
     const enabledSet = new Set<SourceId>(store.config.enabledSources)
     const resolveWorktree = createWorktreeResolver(historyPath)
@@ -354,7 +385,8 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       homeDir,
       resolveWorktree,
       warnK,
-      dangerK
+      dangerK,
+      agentSnapshot: agentSnap
     })
     const out = executeQuery(
       allEvs,
@@ -368,6 +400,16 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       wsScope,
       { active: cw.active.slice(0, 6), level: cw.level, warnK, dangerK }
     )
+    if (out.breakdown.length && agentSnap.runningByPrefix.size) {
+      for (const item of out.breakdown) {
+        if (!item.session) continue
+        const live = agentSnap.runningByPrefix.get(sessionPrefix(item.session))
+        if (live) {
+          item.running = true
+          if (live.terminalId) item.terminalId = live.terminalId
+        }
+      }
+    }
     store.clearNewMarks()
     return cleanJson(out)
   })
@@ -449,7 +491,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     }
     await store.saveConfig(orca.storage)
     scheduleRefreshTimer()
-    updateStatusBar()
+    await updateStatusBar()
     if (store.config.enabledSources.some((s) => !prevEnabled.has(s))) {
       await runScan(false, true)
     }
@@ -462,6 +504,24 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   })
 
   orca.panels.handle('usage.workspace.open', async (input) => {
+    let targetTid = (input?.terminalId || '').trim()
+    if (!targetTid && input?.session) {
+      const snap = await queryOrcaAgentState(orca, seenRunning)
+      targetTid = snap.runningByPrefix.get(sessionPrefix(input.session))?.terminalId || ''
+    }
+    if (targetTid && orca.host.has('terminal.focus')) {
+      try {
+        const focused = await orca.host.call('terminal.focus', { terminalId: targetTid })
+        if (focused?.focused) {
+          const p = (input?.project || '').trim()
+          const b = (input?.branch || '').trim()
+          const lbl = p ? (b ? `${p} (${b})` : p) : '会话终端'
+          return { ok: true, workspaceName: lbl, focusedTerminal: true }
+        }
+      } catch {
+        // Fallback to opening workspace when terminal is gone
+      }
+    }
     if (!orca.host.has('workspace.list') || !orca.host.has('workspace.open')) {
       return { ok: false, reason: '当前宿主不支持打开工作树' }
     }
@@ -530,7 +590,9 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     }
   })
 
-  statusTimer = setInterval(updateStatusBar, STATUS_INTERVAL_MS)
+  statusTimer = setInterval(() => {
+    void updateStatusBar()
+  }, STATUS_INTERVAL_MS)
   statusTimer.unref?.()
   if (!opts.disableAutoBoot) {
     bootTimeout = setTimeout(() => {
@@ -545,11 +607,14 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     stopped = true
     settingsSub?.dispose()
     cmdSub?.dispose()
+    agentEvSub?.dispose()
+    wsEvSub?.dispose()
     if (statusTimer) clearInterval(statusTimer)
     if (refreshTimer) clearInterval(refreshTimer)
     if (bootTimeout) clearTimeout(bootTimeout)
-    settingsSub = cmdSub = null
-    statusTimer = refreshTimer = bootTimeout = null
+    if (eventTimer) clearTimeout(eventTimer)
+    settingsSub = cmdSub = agentEvSub = wsEvSub = null
+    statusTimer = refreshTimer = bootTimeout = eventTimer = null
   }
 }
 

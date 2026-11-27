@@ -44,6 +44,7 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     ].join('\n') + '\n'
   )
 
+  let agyRunning = true
   const host = mockHost({
     results: {
       'workspace.readContext': {
@@ -61,11 +62,52 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
             project: 'plugin-usage',
             path: '/Users/demo/orca/projects/plugin-usage',
             branch: 'main',
-            hostId: 'local'
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: Date.now() }
           }
         ],
         truncated: false
       },
+      'agent.listSessions': () => ({
+        sessions: [
+          {
+            sessionId: 'conv-ctx-test',
+            agent: 'antigravity',
+            title: '实现上下文水位预警',
+            workspaceId: 'ws-plugin-usage',
+            hostId: 'local',
+            branch: 'main',
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            messageCount: 2,
+            totalTokens: 420_000,
+            running: agyRunning
+          },
+          {
+            sessionId: 'sess-alpha',
+            agent: 'claude',
+            title: 'alpha',
+            workspaceId: 'ws-plugin-usage',
+            hostId: 'local',
+            branch: 'main',
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            messageCount: 2,
+            totalTokens: 6800,
+            running: true
+          }
+        ],
+        truncated: false
+      }),
+      'agents.list': () => ({
+        agents: [
+          ...(agyRunning
+            ? [{ terminalId: 'term-agy-1', title: 'agy', agent: 'antigravity', state: 'waiting' as const, stateStartedAt: Date.now(), sessionId: 'conv-ctx-test' }]
+            : []),
+          { terminalId: 'term-claude-1', title: 'claude', agent: 'claude', state: 'working' as const, stateStartedAt: Date.now(), sessionId: 'sess-alpha' }
+        ]
+      }),
+      'terminal.focus': { focused: true },
       'workspace.open': { opened: true }
     }
   })
@@ -193,9 +235,26 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     assert.equal(dangerAlert?.visible, true)
     assert.equal(dangerAlert?.tone, 'danger')
 
-    const qCtx = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'model', tab: 'model' })
+    const qCtx = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'model', tab: 'session' })
     assert.equal(qCtx.contextWater?.level, 'danger')
     assert.ok((qCtx.contextWater?.active.length || 0) >= 1)
+    assert.equal(qCtx.contextWater?.active[0]?.terminalId, 'term-agy-1')
+    assert.equal(qCtx.breakdown.find((b) => b.session === 'sess-alpha')?.terminalId, 'term-claude-1')
+
+    // Focusing a running session focuses its terminal directly
+    const focusRes = await worker.request('usage.workspace.open', {
+      session: 'sess-alpha',
+      project: 'plugin-usage',
+      branch: 'main'
+    })
+    assert.equal(focusRes.ok, true)
+    assert.equal(focusRes.focusedTerminal, true)
+
+    // Closing the high-context session clears the bottom context-alert immediately
+    agyRunning = false
+    await worker.request('usage.refresh')
+    const clearedAlert = (host.callsOf('statusBar.update') as typeof sbCalls).filter((c) => c.id === 'context-alert').pop()
+    assert.equal(clearedAlert?.visible, false)
 
     await worker.request('usage.config.set', { statusBar: 'tokens' })
     const tokSb = (host.callsOf('statusBar.update') as typeof sbCalls).filter((c) => c.id === 'today').pop()
