@@ -81,13 +81,25 @@ function formatSessionLabel(project: string, branch?: string, title?: string, se
   return session ? session.slice(0, 8) : '未知会话'
 }
 
+const agySessionCache = new Map<
+  string,
+  { mtimeMs: number; size: number; item: ActiveSessionContext | null }
+>()
+
+function statFileSafe(p: string): fs.Stats | null {
+  try {
+    return fs.statSync(p)
+  } catch {
+    return null
+  }
+}
+
 function scanAntigravityActiveSessions(
   homeDir: string,
   cutoffTs: number,
   resolveWorktree: WorktreeResolver
 ): ActiveSessionContext[] {
   const brainDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
-  if (!fs.existsSync(brainDir)) return []
   const out: ActiveSessionContext[] = []
   let entries: fs.Dirent[] = []
   try {
@@ -100,18 +112,21 @@ function scanAntigravityActiveSessions(
     if (!d.isDirectory() || d.name.startsWith('.')) continue
     const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
     const compactFile = path.join(logsDir, 'transcript.jsonl')
-    const fullFile = path.join(logsDir, 'transcript_full.jsonl')
-    const targetFile = fs.existsSync(compactFile) ? compactFile : fs.existsSync(fullFile) ? fullFile : ''
-    if (!targetFile) continue
+    let targetFile = compactFile
+    let st = statFileSafe(compactFile)
+    if (!st) {
+      targetFile = path.join(logsDir, 'transcript_full.jsonl')
+      st = statFileSafe(targetFile)
+    }
+    if (!st || st.mtimeMs < cutoffTs || st.size <= 0) continue
 
-    let st: fs.Stats
-    try {
-      st = fs.statSync(targetFile)
-    } catch {
+    const hit = agySessionCache.get(targetFile)
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      if (hit.item && hit.item.ts >= cutoffTs) out.push(hit.item)
       continue
     }
-    if (st.mtimeMs < cutoffTs || st.size <= 0) continue
 
+    let found: ActiveSessionContext | null = null
     let fd = -1
     try {
       fd = fs.openSync(targetFile, 'r')
@@ -143,7 +158,7 @@ function scanAntigravityActiveSessions(
         const wt = resolveWorktree(cwd)
         const title = extractShortTitle(head)
         const session = d.name.slice(0, 12)
-        out.push({
+        found = {
           key: `antigravity:${session}`,
           source: 'antigravity',
           session,
@@ -154,9 +169,12 @@ function scanAntigravityActiveSessions(
           label: formatSessionLabel(wt.project, wt.branch, title, session),
           ts: rowTs,
           contextTokens: ctxTokens
-        })
+        }
+        out.push(found)
         break
       }
+      if (agySessionCache.size > 256) agySessionCache.clear()
+      agySessionCache.set(targetFile, { mtimeMs: st.mtimeMs, size: st.size, item: found })
     } catch {
       // Ignore transient read errors while a transcript is being written
     } finally {

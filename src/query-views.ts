@@ -221,11 +221,20 @@ export function buildHeatmap(
   const speedByDay = metric === 'speed' ? new Map<number, number[]>() : null
   const allSpeeds: number[] = []
 
+  let curDayStart = -1
+  let curDayEnd = -1
   for (const e of events) {
     if (e.ts < startDay) continue
     if (!enabledSources.has(e.source) || !selectedSources.has(e.source)) continue
     if (selectedModels.size > 0 && !selectedModels.has(e.model)) continue
-    const k = startOfLocalDay(e.ts)
+    let k: number
+    if (e.ts >= curDayStart && e.ts < curDayEnd) {
+      k = curDayStart
+    } else {
+      curDayStart = startOfLocalDay(e.ts)
+      curDayEnd = startOfLocalDay(curDayStart + DAY_MS + 2 * HOUR_MS)
+      k = curDayStart
+    }
     if (speedByDay) {
       const sp = calcEventSpeed(e)
       if (sp !== null) {

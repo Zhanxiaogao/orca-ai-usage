@@ -2,6 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { antigravityAdapter } from './adapters/antigravity.ts'
+import { codexAdapter } from './adapters/codex.ts'
+import { defaultPluginCacheDir } from './store.ts'
 import activate, { deactivate } from './worker.ts'
 
 test('worker scans incremental logs, updates statusBar, persists config, and exports CSV without refusals', async () => {
@@ -268,6 +271,409 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
     assert.equal(openRes.ok, true)
     assert.equal(openRes.workspaceName, 'plugin-usage (main)')
     await worker.command('ai-usage.openPanel')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('disabled sources persist across restart, strictly skip FS scanning, and re-enabling restores old + new data', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-persist-'))
+  const dayStart = new Date()
+  dayStart.setHours(0, 0, 1, 0)
+  const baseTs = Math.max(dayStart.getTime(), Date.now() - 20_000)
+
+  const claudeDir = path.join(tmpHome, '.claude', 'projects', 'demo')
+  fs.mkdirSync(claudeDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(claudeDir, 'c1.jsonl'),
+    JSON.stringify({
+      type: 'assistant',
+      sessionId: 'sess-claude-1',
+      requestId: 'req-c1',
+      cwd: '/Users/demo/orca/projects/plugin-usage',
+      timestamp: new Date(baseTs).toISOString(),
+      message: {
+        id: 'msg_c1',
+        model: 'claude-opus-5-5',
+        usage: { input_tokens: 1000, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0, output_tokens: 100 }
+      }
+    }) + '\n'
+  )
+
+  const codexDir = path.join(tmpHome, '.codex', 'sessions', '2026', '12')
+  fs.mkdirSync(codexDir, { recursive: true })
+  const codexFile = path.join(codexDir, 'rollout-2026-12-02-01a11a5d-f9fe-7481-ab56-a4e601ad400d.jsonl')
+  fs.writeFileSync(
+    codexFile,
+    [
+      JSON.stringify({
+        timestamp: new Date(baseTs + 1000).toISOString(),
+        type: 'session_meta',
+        payload: { session_id: '01a11a5d-f9fe-7481-ab56-a4e601ad400d', cwd: '/Users/demo/orca/projects/plugin-usage' }
+      }),
+      JSON.stringify({
+        timestamp: new Date(baseTs + 1500).toISOString(),
+        type: 'turn_context',
+        payload: { model: 'gpt-5.1-codex', cwd: '/Users/demo/orca/projects/plugin-usage' }
+      }),
+      JSON.stringify({
+        timestamp: new Date(baseTs + 2500).toISOString(),
+        type: 'token_usage_record',
+        payload: {
+          response_id: 'resp_1',
+          usage: { input_tokens: 5000, cached_input_tokens: 1000, output_tokens: 200 },
+          thread_token_usage: { total_tokens: 5200 }
+        }
+      })
+    ].join('\n') + '\n'
+  )
+
+  const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'conv-agy-1', '.system_generated', 'logs')
+  fs.mkdirSync(agyLogDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(agyLogDir, 'transcript.jsonl'),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-high',
+      input_tokens: 150_000,
+      cache_read_tokens: 300_000,
+      output_tokens: 500,
+      created_at: new Date().toISOString()
+    }) + '\n'
+  )
+
+  const origCodexDiscover = codexAdapter.discoverFiles
+  const origAgyDiscover = antigravityAdapter.discoverFiles
+  let codexDiscoverCalls = 0
+  let agyDiscoverCalls = 0
+  codexAdapter.discoverFiles = (h) => {
+    codexDiscoverCalls++
+    return origCodexDiscover(h)
+  }
+  antigravityAdapter.discoverFiles = (h) => {
+    agyDiscoverCalls++
+    return origAgyDiscover(h)
+  }
+
+  const makeMod = () => ({
+    default: (orca: Parameters<typeof activate>[0]) =>
+      activate(orca, { homeDir: tmpHome, disableNetworkSync: true, disableAutoBoot: true, disableExternalCli: true }),
+    deactivate
+  })
+
+  try {
+    const host1 = mockHost()
+    const w1 = await mountWorker(makeMod(), { host: host1 })
+    try {
+      await w1.request('usage.refresh')
+      const qInit = await w1.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(qInit.summary.requests, 2)
+      assert.equal(qInit.contextWater?.level, 'warning')
+
+      // Disable codex & antigravity, keep only claude
+      const snapDis = await w1.request('usage.config.set', { enabledSources: ['claude'], refreshSec: 120 })
+      assert.deepEqual(snapDis.config.enabledSources, ['claude'])
+      assert.equal(snapDis.config.refreshSec, 120)
+      assert.equal(snapDis.sources.find((s) => s.id === 'codex')?.files, 0)
+      assert.equal(snapDis.sources.find((s) => s.id === 'codex')?.events, 0)
+      assert.equal(host1.data().settings.enableCodex, false)
+      assert.equal(host1.data().settings.enableClaude, true)
+
+      const qAfterDis = await w1.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(qAfterDis.summary.requests, 1)
+      assert.equal(qAfterDis.contextWater?.level, 'normal')
+      assert.ok(qAfterDis.contextWater?.active.every((s) => s.source === 'claude'))
+      const lastAlert = (host1.callsOf('statusBar.update') as { id: string; visible?: boolean }[])
+        .filter((c) => c.id === 'context-alert')
+        .pop()
+      assert.equal(lastAlert?.visible, false)
+    } finally {
+      await w1.deactivate()
+    }
+
+    // While codex is disabled, append a new turn to codex log
+    fs.appendFileSync(
+      codexFile,
+      JSON.stringify({
+        timestamp: new Date(baseTs + 5000).toISOString(),
+        type: 'token_usage_record',
+        payload: {
+          response_id: 'resp_2',
+          usage: { input_tokens: 3000, cached_input_tokens: 500, output_tokens: 150 },
+          thread_token_usage: { total_tokens: 8350 }
+        }
+      }) + '\n'
+    )
+
+    // Restart worker with a fresh mockHost (even with default manifest settings enableCodex=true)
+    codexDiscoverCalls = 0
+    agyDiscoverCalls = 0
+    const host2 = mockHost({
+      settings: { enableClaude: true, enableCodex: true, enableAntigravity: true, enableGemini: true, refreshSec: 60 }
+    })
+    const w2 = await mountWorker(makeMod(), { host: host2 })
+    try {
+      const snapBoot = await w2.request('usage.config.get')
+      assert.deepEqual(snapBoot.config.enabledSources, ['claude'])
+      assert.equal(snapBoot.config.refreshSec, 120)
+      assert.equal(codexDiscoverCalls, 0)
+      assert.equal(agyDiscoverCalls, 0)
+
+      await w2.request('usage.refresh')
+      assert.equal(codexDiscoverCalls, 0)
+      assert.equal(agyDiscoverCalls, 0)
+
+      const qStillDisabled = await w2.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(qStillDisabled.summary.requests, 1)
+      assert.equal(qStillDisabled.contextWater?.level, 'normal')
+      assert.ok(qStillDisabled.contextWater?.active.every((s) => s.source === 'claude'))
+
+      // Re-enable codex -> restores cached shard + incrementally scans the newly appended turn immediately
+      const snapRe = await w2.request('usage.config.set', { enabledSources: ['claude', 'codex'] })
+      assert.deepEqual(snapRe.config.enabledSources, ['claude', 'codex'])
+      assert.ok(codexDiscoverCalls >= 1)
+      assert.equal(agyDiscoverCalls, 0)
+      assert.equal(snapRe.sources.find((s) => s.id === 'codex')?.events, 2)
+
+      const qRestored = await w2.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(qRestored.summary.requests, 3)
+
+      // Edge case: disable codex, delete its shard while stale cursor remains, then re-enable -> recovers cleanly
+      await w2.request('usage.config.set', { enabledSources: ['claude'] })
+      fs.rmSync(path.join(defaultPluginCacheDir(tmpHome), 'events-codex-v1.json'), { force: true })
+      const snapRecovered = await w2.request('usage.config.set', { enabledSources: ['claude', 'codex'] })
+      assert.equal(snapRecovered.sources.find((s) => s.id === 'codex')?.events, 2)
+
+      // Edge case: disabling ALL sources persists safely without resetting to defaults or crashing
+      const snapEmpty = await w2.request('usage.config.set', { enabledSources: [] })
+      assert.deepEqual(snapEmpty.config.enabledSources, [])
+      codexDiscoverCalls = 0
+      agyDiscoverCalls = 0
+      await w2.request('usage.refresh')
+      assert.equal(codexDiscoverCalls, 0)
+      assert.equal(agyDiscoverCalls, 0)
+      const qEmpty = await w2.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(qEmpty.summary.requests, 0)
+      assert.equal(qEmpty.summary.tokens, 0)
+      const csvEmpty = await w2.request('usage.export', { range: 'today' })
+      assert.equal(csvEmpty.count, 0)
+    } finally {
+      await w2.deactivate()
+    }
+
+    // Restart with all sources disabled -> remains empty (does NOT reset to all 4)
+    const w3 = await mountWorker(makeMod(), { host: mockHost() })
+    try {
+      const snapEmptyBoot = await w3.request('usage.config.get')
+      assert.deepEqual(snapEmptyBoot.config.enabledSources, [])
+      assert.equal(codexDiscoverCalls, 0)
+      assert.equal(agyDiscoverCalls, 0)
+      assert.deepEqual(w3.refusals, [])
+    } finally {
+      await w3.deactivate()
+    }
+  } finally {
+    codexAdapter.discoverFiles = origCodexDiscover
+    antigravityAdapter.discoverFiles = origAgyDiscover
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('agent.status.changed throttles redundant refreshes while still clearing closed context alerts', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-throttle-'))
+  const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'conv-hot-1', '.system_generated', 'logs')
+  fs.mkdirSync(agyLogDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(agyLogDir, 'transcript.jsonl'),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-high',
+      input_tokens: 150_000,
+      cache_read_tokens: 300_000,
+      output_tokens: 500,
+      created_at: new Date().toISOString()
+    }) + '\n'
+  )
+
+  let agyRunning = true
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-1',
+            kind: 'worktree',
+            name: 'demo',
+            project: 'demo',
+            path: '/Users/demo/project',
+            branch: 'main',
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: Date.now() }
+          }
+        ],
+        truncated: false
+      },
+      'agent.listSessions': () => ({
+        sessions: [
+          {
+            sessionId: 'conv-hot-1',
+            agent: 'antigravity',
+            title: 'hot session',
+            workspaceId: 'ws-1',
+            hostId: 'local',
+            branch: 'main',
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            messageCount: 2,
+            totalTokens: 450_000,
+            running: agyRunning
+          }
+        ],
+        truncated: false
+      }),
+      'agents.list': () => ({
+        agents: agyRunning
+          ? [{ terminalId: 'term-1', title: 'agy', agent: 'antigravity', state: 'working' as const, stateStartedAt: Date.now(), sessionId: 'conv-hot-1' }]
+          : []
+      })
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: (orca: Parameters<typeof activate>[0]) =>
+        activate(orca, {
+          homeDir: tmpHome,
+          disableNetworkSync: true,
+          disableAutoBoot: true,
+          disableExternalCli: true,
+          eventDebounceMs: 25,
+          eventMinIntervalMs: 50
+        }),
+      deactivate
+    },
+    { host }
+  )
+
+  try {
+    await worker.request('usage.config.get')
+    const postsBefore = worker.posts.length
+    const sbCallsBefore = host.callsOf('statusBar.update').length
+
+    // Burst of agent.status.changed while same session stays running & context unchanged -> no duplicate statusBar IPC or panel push
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'working',
+      receivedAt: Date.now(),
+      sessionId: 'conv-hot-1'
+    })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'waiting',
+      receivedAt: Date.now(),
+      sessionId: 'conv-hot-1'
+    })
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(worker.posts.length, postsBefore)
+    assert.equal(host.callsOf('statusBar.update').length, sbCallsBefore)
+
+    // Session closes -> context-alert clears immediately AND panel gets notified
+    agyRunning = false
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'done',
+      receivedAt: Date.now(),
+      sessionId: 'conv-hot-1'
+    })
+    await new Promise((r) => setTimeout(r, 90))
+    const lastAlert = (host.callsOf('statusBar.update') as { id: string; visible?: boolean }[])
+      .filter((c) => c.id === 'context-alert')
+      .pop()
+    assert.equal(lastAlert?.visible, false)
+    assert.equal(worker.posts.length, postsBefore + 1)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('legacy events-v1.json migrates to per-source shards and keeps disabled source out of memory until re-enabled', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-migrate-'))
+  const cacheDir = defaultPluginCacheDir(tmpHome)
+  fs.mkdirSync(cacheDir, { recursive: true })
+  const now = Date.now()
+  fs.writeFileSync(
+    path.join(cacheDir, 'config-v1.json'),
+    JSON.stringify({ enabledSources: ['claude'], refreshSec: 90 })
+  )
+  fs.writeFileSync(
+    path.join(cacheDir, 'events-v1.json'),
+    JSON.stringify({
+      updatedAt: now,
+      events: [
+        {
+          id: 'claude:s1:m1',
+          ts: now - 2000,
+          source: 'claude',
+          model: 'claude-opus-5-5',
+          project: 'demo',
+          session: 's1',
+          input: 100,
+          cached: 0,
+          cacheWrite: 0,
+          output: 50,
+          reasoning: 0,
+          status: 'ok'
+        },
+        {
+          id: 'codex:s2:m2',
+          ts: now - 1000,
+          source: 'codex',
+          model: 'gpt-5.1-codex',
+          project: 'demo',
+          session: 's2',
+          input: 200,
+          cached: 0,
+          cacheWrite: 0,
+          output: 80,
+          reasoning: 0,
+          status: 'ok'
+        }
+      ]
+    })
+  )
+
+  const worker = await mountWorker(
+    {
+      default: (orca: Parameters<typeof activate>[0]) =>
+        activate(orca, { homeDir: tmpHome, disableNetworkSync: true, disableAutoBoot: true, disableExternalCli: true }),
+      deactivate
+    },
+    { host: mockHost() }
+  )
+
+  try {
+    const q1 = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+    assert.equal(q1.summary.requests, 1)
+    assert.equal(q1.config.refreshSec, 90)
+    assert.ok(fs.existsSync(path.join(cacheDir, 'events-codex-v1.json')))
+    assert.ok(fs.existsSync(path.join(cacheDir, 'events-claude-v1.json')))
+
+    // Re-enabling codex loads its migrated shard immediately
+    await worker.request('usage.config.set', { enabledSources: ['claude', 'codex'] })
+    const q2 = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
+    assert.equal(q2.summary.requests, 2)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

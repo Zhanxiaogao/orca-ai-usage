@@ -85,13 +85,18 @@ function scanOneFile(
   cursors: CursorMap,
   homeDir: string,
   resolveWorktree: WorktreeResolver,
-  skipAncient: boolean
+  skipAncient: boolean,
+  preStat?: fs.Stats
 ): UsageEvent[] | null {
   let st: fs.Stats
-  try {
-    st = fs.statSync(filePath)
-  } catch {
-    return null
+  if (preStat) {
+    st = preStat
+  } else {
+    try {
+      st = fs.statSync(filePath)
+    } catch {
+      return null
+    }
   }
   if (!st.isFile() || st.size === 0) return null
 
@@ -161,21 +166,48 @@ export function scanAdapterFiles(
 export async function scanAdapterFilesAsync(
   adapter: UsageAdapter,
   cursors: CursorMap,
-  opts: { homeDir: string; resolveWorktree: WorktreeResolver; onBatch?: (batch: UsageEvent[]) => void }
+  opts: {
+    homeDir: string
+    resolveWorktree: WorktreeResolver
+    onBatch?: (batch: UsageEvent[]) => void
+    resetCursors?: boolean
+  }
 ): Promise<ScanAdapterResult> {
   const rawFiles = adapter.discoverFiles(opts.homeDir)
-  const withMtime = rawFiles.map((f) => {
-    try { return { f, m: cursors[f]?.mtimeMs || fs.statSync(f).mtimeMs } } catch { return { f, m: 0 } }
-  })
-  withMtime.sort((a, b) => b.m - a.m)
+  const withStat: { f: string; m: number; st?: fs.Stats }[] = []
+  let lastYield = Date.now()
+
+  for (let i = 0; i < rawFiles.length; i++) {
+    const f = rawFiles[i]
+    if (opts.resetCursors) delete cursors[f]
+    try {
+      const st = fs.statSync(f)
+      withStat.push({ f, m: st.mtimeMs, st })
+    } catch {
+      // File disappeared between discover and stat
+    }
+    if (Date.now() - lastYield >= 12) {
+      await new Promise<void>((r) => setImmediate(r))
+      lastYield = Date.now()
+    }
+  }
+  withStat.sort((a, b) => b.m - a.m)
 
   const events: UsageEvent[] = []
   let pendingBatch: UsageEvent[] = []
   let changedFiles = 0
-  let lastYield = Date.now()
+  lastYield = Date.now()
 
-  for (let i = 0; i < withMtime.length; i++) {
-    const parsed = scanOneFile(withMtime[i].f, adapter, cursors, opts.homeDir, opts.resolveWorktree, true)
+  for (let i = 0; i < withStat.length; i++) {
+    const parsed = scanOneFile(
+      withStat[i].f,
+      adapter,
+      cursors,
+      opts.homeDir,
+      opts.resolveWorktree,
+      true,
+      withStat[i].st
+    )
     if (parsed !== null) {
       changedFiles++
       if (parsed.length) {

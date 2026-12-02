@@ -23,11 +23,27 @@ import {
   summarize
 } from './query.ts'
 import { scanAdapterFilesAsync } from './scanner.ts'
-import { UsageStore } from './store.ts'
+import { UsageStore, normalizeEnabledSources } from './store.ts'
 import { createWorktreeResolver, defaultOrcaHistoryPath } from './worktree.ts'
 
 const DAY_MS = 86_400_000
 const STATUS_INTERVAL_MS = 60_000
+const EVENT_DEBOUNCE_MS = 600
+const EVENT_MIN_INTERVAL_MS = 1500
+
+const SOURCE_SETTING_KEYS: Record<SourceId, string> = {
+  claude: 'enableClaude',
+  codex: 'enableCodex',
+  antigravity: 'enableAntigravity',
+  gemini: 'enableGemini'
+}
+
+const SETTING_TO_SOURCE: Record<string, SourceId> = {
+  enableClaude: 'claude',
+  enableCodex: 'codex',
+  enableAntigravity: 'antigravity',
+  enableGemini: 'gemini'
+}
 
 export type WorkerInitOptions = {
   homeDir?: string
@@ -35,6 +51,8 @@ export type WorkerInitOptions = {
   disableNetworkSync?: boolean
   disableAutoBoot?: boolean
   disableExternalCli?: boolean
+  eventDebounceMs?: number
+  eventMinIntervalMs?: number
 }
 
 let activeDispose: (() => void) | null = null
@@ -72,7 +90,15 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   let agentEvSub: Disposable | null = null
   let wsEvSub: Disposable | null = null
   const seenRunning = new Set<string>()
+  const pendingRescan = new Set<SourceId>()
+  const pendingResetCursors = new Set<SourceId>()
   let statusSeq = 0
+  let lastTodaySig = ''
+  let lastAlertSig = ''
+  let lastRunningSig = ''
+  let hasRunningSig = false
+  let lastEventRefreshAt = 0
+  let eventCheckPanel = false
   let syncingSettings = false
   let stopped = false
 
@@ -83,13 +109,16 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     return Math.min(86_400, Math.max(5, Math.round(n)))
   }
 
-  const syncFromHostSettings = async (includeRefresh: boolean): Promise<boolean> => {
+  const syncFromHostSettings = async (
+    changedKey?: string
+  ): Promise<{ changed: boolean; newlyEnabled: SourceId[]; disabledAny: boolean }> => {
     try {
       const raw = await orca.settings.get()
       const prevW = store.config.contextWarnK
       const prevD = store.config.contextDangerK
       const prevV = store.config.defaultView
       const prevR = store.config.refreshSec
+      const prevEnabled = new Set<SourceId>(store.config.enabledSources)
       const w = Number(raw?.contextWarnK)
       const d = Number(raw?.contextDangerK)
       if (Number.isFinite(w) && w > 0) store.config.contextWarnK = w
@@ -97,25 +126,60 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       if (raw?.defaultView === 'live' || raw?.defaultView === 'overview') {
         store.config.defaultView = raw.defaultView
       }
-      if (includeRefresh && raw?.refreshSec != null) {
+      if (changedKey === 'refreshSec' && raw?.refreshSec != null) {
         store.config.refreshSec = normalizeRefreshSec(raw.refreshSec, store.config.refreshSec)
       }
-      return (
+
+      const nextEnabledSet = new Set<SourceId>(store.config.enabledSources)
+      const changedSource = changedKey ? SETTING_TO_SOURCE[changedKey] : undefined
+      if (changedSource && typeof raw?.[changedKey!] === 'boolean') {
+        if (raw[changedKey!]) nextEnabledSet.add(changedSource)
+        else nextEnabledSet.delete(changedSource)
+      } else if (!changedKey && !store.hasPersistedConfig && raw) {
+        for (const src of ALL_SOURCES) {
+          const val = raw[SOURCE_SETTING_KEYS[src]]
+          if (typeof val === 'boolean') {
+            if (val) nextEnabledSet.add(src)
+            else nextEnabledSet.delete(src)
+          }
+        }
+      }
+      const nextEnabled = ALL_SOURCES.filter((s) => nextEnabledSet.has(s))
+      const newlyEnabled = nextEnabled.filter((s) => !prevEnabled.has(s))
+      const disabledAny = [...prevEnabled].some((s) => !nextEnabledSet.has(s))
+      if (newlyEnabled.length > 0 || disabledAny) {
+        store.config.enabledSources = nextEnabled
+      }
+
+      const changed =
         store.config.contextWarnK !== prevW ||
         store.config.contextDangerK !== prevD ||
         store.config.defaultView !== prevV ||
-        store.config.refreshSec !== prevR
-      )
+        store.config.refreshSec !== prevR ||
+        newlyEnabled.length > 0 ||
+        disabledAny
+      return { changed, newlyEnabled, disabledAny }
     } catch {
-      return false
+      return { changed: false, newlyEnabled: [], disabledAny: false }
     }
   }
 
-  const updateStatusBar = async (): Promise<void> => {
-    if (stopped || !orca.host.has('statusBar.update')) return
+  const updateStatusBar = async (): Promise<{
+    alertChanged: boolean
+    statusChanged: boolean
+    runningChanged: boolean
+  }> => {
+    const emptyRes = { alertChanged: false, statusChanged: false, runningChanged: false }
+    if (stopped || !orca.host.has('statusBar.update')) return emptyRes
     const seq = ++statusSeq
     const agentSnapshot = await queryOrcaAgentState(orca, seenRunning)
-    if (stopped || seq !== statusSeq) return
+    if (stopped || seq !== statusSeq) return emptyRes
+
+    const runningSig = [...agentSnapshot.runningByPrefix.keys()].sort().join(',')
+    const runningChanged = hasRunningSig && runningSig !== lastRunningSig
+    lastRunningSig = runningSig
+    hasRunningSig = true
+
     const cfg = store.config
     const enabled = new Set<SourceId>(cfg.enabledSources)
     const allEvs = store.events()
@@ -130,29 +194,46 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       agentSnapshot
     })
 
+    let alertChanged = false
     if (ctxWater.level === 'normal' || !ctxWater.top) {
-      void orca.host.call('statusBar.update', { id: 'context-alert', visible: false }).catch(() => undefined)
+      const sig = 'hide'
+      if (sig !== lastAlertSig) {
+        lastAlertSig = sig
+        alertChanged = true
+        void orca.host.call('statusBar.update', { id: 'context-alert', visible: false }).catch(() => undefined)
+      }
     } else {
       const alertText = `ctx ${fmtContextK(ctxWater.top.contextTokens)}`.slice(0, 64)
       const alertTip = buildContextAlertTooltip(ctxWater.exceeded, cfg.contextDangerK || 500)
-      void orca.host
-        .call('statusBar.update', {
-          id: 'context-alert',
-          visible: true,
-          icon: 'warning',
-          tone: ctxWater.level,
-          text: alertText,
-          tooltip: alertTip
-        })
-        .catch(() => undefined)
+      const sig = `${ctxWater.level}|${alertText}|${alertTip}`
+      if (sig !== lastAlertSig) {
+        lastAlertSig = sig
+        alertChanged = true
+        void orca.host
+          .call('statusBar.update', {
+            id: 'context-alert',
+            visible: true,
+            icon: 'warning',
+            tone: ctxWater.level,
+            text: alertText,
+            tooltip: alertTip
+          })
+          .catch(() => undefined)
+      }
     }
 
+    let statusChanged = false
     if (cfg.statusBar === 'hide') {
-      void orca.host.call('statusBar.update', { id: 'today', visible: false }).catch(() => undefined)
-      return
+      const sig = 'hide'
+      if (sig !== lastTodaySig) {
+        lastTodaySig = sig
+        statusChanged = true
+        void orca.host.call('statusBar.update', { id: 'today', visible: false }).catch(() => undefined)
+      }
+      return { alertChanged, statusChanged, runningChanged }
     }
     const t0 = startOfLocalDay(Date.now())
-    const todayEvs = allEvs.filter((e) => e.ts >= t0 && enabled.has(e.source))
+    const todayEvs = store.eventsSince(t0).filter((e) => enabled.has(e.source))
     const s = summarize(todayEvs, cfg.customPrices, store.syncedPrices)
     const sp = computeSpeedStats(todayEvs)
 
@@ -187,31 +268,54 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       tipParts.push(`ctx ${fmtContextK(ctxWater.top.contextTokens)} (${ctxWater.top.label})`)
     }
     const tooltip = tipParts.join(' ｜ ').replace(/[\r\n]+/g, ' ').slice(0, 256)
-    void orca.host.call('statusBar.update', { id: 'today', visible: true, icon: 'zap', text, tooltip }).catch(() => undefined)
+    const todaySig = `${text}|${tooltip}`
+    if (todaySig !== lastTodaySig) {
+      lastTodaySig = todaySig
+      statusChanged = true
+      void orca.host.call('statusBar.update', { id: 'today', visible: true, icon: 'zap', text, tooltip }).catch(() => undefined)
+    }
+    return { alertChanged, statusChanged, runningChanged }
   }
 
   const ready = store
     .load(orca.storage)
-    .then(() => syncFromHostSettings(false))
+    .then(async () => {
+      const res = await syncFromHostSettings()
+      if (res.disabledAny) await store.unloadDisabledSources(new Set(store.config.enabledSources))
+      if (res.newlyEnabled.length > 0) store.ensureSourcesLoaded(res.newlyEnabled)
+    })
     .then(
       () => updateStatusBar(),
       (err) => orca.log(`load failed: ${err instanceof Error ? err.message : String(err)}`)
     )
 
-  const scheduleEventRefresh = (): void => {
+  const eventDebounceMs = opts.eventDebounceMs ?? EVENT_DEBOUNCE_MS
+  const eventMinIntervalMs = opts.eventMinIntervalMs ?? EVENT_MIN_INTERVAL_MS
+
+  const scheduleEventRefresh = (kind: 'agent' | 'workspace'): void => {
     if (stopped) return
+    if (kind === 'agent') eventCheckPanel = true
     if (eventTimer) clearTimeout(eventTimer)
+    const sinceLast = Date.now() - lastEventRefreshAt
+    const delay = Math.max(eventDebounceMs, eventMinIntervalMs - sinceLast)
     eventTimer = setTimeout(() => {
       eventTimer = null
       if (stopped) return
-      void updateStatusBar().then(() => safePost(0))
-    }, 400)
+      const shouldCheckPanel = eventCheckPanel
+      eventCheckPanel = false
+      lastEventRefreshAt = Date.now()
+      void updateStatusBar().then((res) => {
+        if (res.alertChanged || (shouldCheckPanel && res.runningChanged)) {
+          safePost(0)
+        }
+      })
+    }, delay)
     eventTimer.unref?.()
   }
 
   try {
-    agentEvSub = orca.events.on('agent.status.changed', scheduleEventRefresh)
-    wsEvSub = orca.events.on('workspace.changed', scheduleEventRefresh)
+    agentEvSub = orca.events.on('agent.status.changed', () => scheduleEventRefresh('agent'))
+    wsEvSub = orca.events.on('workspace.changed', () => scheduleEventRefresh('workspace'))
   } catch {
     // Ignore when mock or older host lacks event subscriptions
   }
@@ -219,12 +323,23 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   try {
     settingsSub = orca.settings.onDidChange((change) => {
       if (stopped || syncingSettings) return
-      void syncFromHostSettings(change?.key === 'refreshSec').then(async (changed) => {
-        if (!changed || stopped) return
+      void syncFromHostSettings(change?.key).then(async (res) => {
+        if (!res.changed || stopped) return
+        if (res.disabledAny) {
+          await store.unloadDisabledSources(new Set(store.config.enabledSources))
+        }
         await store.saveConfig(orca.storage)
         scheduleRefreshTimer()
-        await updateStatusBar()
-        safePost(0)
+        if (res.newlyEnabled.length > 0) {
+          const { missingShard } = store.ensureSourcesLoaded(res.newlyEnabled)
+          await runScan(false, true, {
+            onlySources: res.newlyEnabled,
+            resetCursors: new Set(missingShard)
+          })
+        } else {
+          await updateStatusBar()
+          safePost(0)
+        }
       })
     })
   } catch {
@@ -240,35 +355,73 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     }
   }
 
-  const runScan = (markNew: boolean, notifyPanel: boolean): Promise<{ added: number; updatedAt: number }> => {
-    if (scanning) return scanning
+  const runScan = async (
+    markNew: boolean,
+    notifyPanel: boolean,
+    scanOpts?: { onlySources?: SourceId[]; resetCursors?: Set<SourceId> }
+  ): Promise<{ added: number; updatedAt: number }> => {
+    if (scanning) {
+      if (scanOpts?.onlySources?.length) {
+        for (const s of scanOpts.onlySources) pendingRescan.add(s)
+        if (scanOpts.resetCursors) {
+          for (const s of scanOpts.resetCursors) pendingResetCursors.add(s)
+        }
+        await scanning
+        if (stopped) return { added: 0, updatedAt: store.updatedAt }
+        const queued = [...pendingRescan].filter((s) => store.config.enabledSources.includes(s))
+        const queuedReset = new Set<SourceId>(
+          [...pendingResetCursors].filter((s) => queued.includes(s))
+        )
+        pendingRescan.clear()
+        pendingResetCursors.clear()
+        if (queued.length > 0) {
+          return runScan(markNew, notifyPanel, { onlySources: queued, resetCursors: queuedReset })
+        }
+      }
+      return scanning
+    }
+
     scanning = (async () => {
       try {
         await ready
         if (stopped) return { added: 0, updatedAt: store.updatedAt }
+        const enabledSet = new Set<SourceId>(store.config.enabledSources)
+        const targetSources = scanOpts?.onlySources
+          ? scanOpts.onlySources.filter((s) => enabledSet.has(s))
+          : [...store.config.enabledSources]
         const resolveWorktree = createWorktreeResolver(historyPath)
         const hasCachedBefore = store.events().length > 0
         let totalChanged = 0
         let added = 0
         let lastFlush = Date.now()
+        let batchStatusBusy = false
 
-        for (const srcId of store.config.enabledSources) {
+        for (const srcId of targetSources) {
           if (stopped) break
+          if (!store.config.enabledSources.includes(srcId)) continue
           const res = await scanAdapterFilesAsync(ADAPTER_MAP[srcId], store.cursors, {
             homeDir,
             resolveWorktree,
+            resetCursors: scanOpts?.resetCursors?.has(srcId),
             onBatch: (batch) => {
               added += store.upsert(batch, markNew && hasCachedBefore)
-              if (notifyPanel && Date.now() - lastFlush >= 700) {
+              if (notifyPanel && !batchStatusBusy && Date.now() - lastFlush >= 1500) {
                 lastFlush = Date.now()
-                updateStatusBar()
-                safePost(added)
+                batchStatusBusy = true
+                void updateStatusBar()
+                  .then(() => safePost(added))
+                  .finally(() => {
+                    batchStatusBusy = false
+                  })
               }
             }
           })
-          store.fileCounts[srcId] = res.fileCount
+          if (store.config.enabledSources.includes(srcId)) {
+            store.fileCounts[srcId] = res.fileCount
+          }
           totalChanged += res.changedFiles
         }
+        if (added > 0) store.pruneOld()
         store.updatedAt = Date.now()
         if (totalChanged > 0) await store.saveEventsAndCursors()
         await updateStatusBar()
@@ -295,7 +448,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
         store.syncedPrices = catalog
         store.pricesSyncedAt = Date.now()
         await store.savePrices(orca.storage)
-        updateStatusBar()
+        void updateStatusBar()
       }
       return count
     } catch (err) {
@@ -305,9 +458,11 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   }
 
   const buildSnapshot = (): ConfigSnapshot => {
+    const enabledSet = new Set<SourceId>(store.config.enabledSources)
     const counts: Record<SourceId, number> = { claude: 0, codex: 0, antigravity: 0, gemini: 0 }
     const modelSet = new Set<string>()
     for (const e of store.events()) {
+      if (!enabledSet.has(e.source)) continue
       counts[e.source]++
       modelSet.add(e.model)
     }
@@ -315,8 +470,8 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       id: a.id,
       name: a.name,
       path: a.displayPath,
-      files: store.fileCounts[a.id] || a.discoverFiles(homeDir).length,
-      events: counts[a.id]
+      files: enabledSet.has(a.id) ? store.fileCounts[a.id] || 0 : 0,
+      events: enabledSet.has(a.id) ? counts[a.id] : 0
     }))
     const models = [...modelSet]
       .map((m) => ({ model: m, price: resolveModelPrice(m, store.config.customPrices, store.syncedPrices) }))
@@ -437,10 +592,12 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
 
   orca.panels.handle('usage.config.set', async (patch) => {
     await ready
-    const prevEnabled = new Set(store.config.enabledSources)
-    const nextEnabled = Array.isArray(patch?.enabledSources)
-      ? patch.enabledSources.filter((s): s is SourceId => ALL_SOURCES.includes(s))
+    const prevEnabled = new Set<SourceId>(store.config.enabledSources)
+    const hasEnabledPatch = Array.isArray(patch?.enabledSources)
+    const nextEnabled = hasEnabledPatch
+      ? normalizeEnabledSources(patch.enabledSources, store.config.enabledSources)
       : store.config.enabledSources
+    const nextEnabledSet = new Set<SourceId>(nextEnabled)
     const nextWarnK = Math.max(10, Number(patch?.contextWarnK ?? store.config.contextWarnK) || 400)
     const nextDangerK = Math.max(nextWarnK, Number(patch?.contextDangerK ?? store.config.contextDangerK) || 500)
     const nextView =
@@ -456,7 +613,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     store.config = {
       ...store.config,
       ...patch,
-      enabledSources: nextEnabled.length ? nextEnabled : store.config.enabledSources,
+      enabledSources: nextEnabled,
       usdToCny: Number(patch?.usdToCny || store.config.usdToCny) || 7.2,
       defaultView: nextView,
       refreshSec: nextRefresh,
@@ -473,7 +630,8 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
       patch?.contextWarnK != null ||
       patch?.contextDangerK != null ||
       patch?.defaultView != null ||
-      patch?.refreshSec != null
+      patch?.refreshSec != null ||
+      hasEnabledPatch
     ) {
       syncingSettings = true
       try {
@@ -483,17 +641,33 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
           await orca.settings.set('contextWarnK', nextWarnK)
           await orca.settings.set('contextDangerK', nextDangerK)
         }
+        if (hasEnabledPatch) {
+          for (const src of ALL_SOURCES) {
+            await orca.settings.set(SOURCE_SETTING_KEYS[src], nextEnabledSet.has(src))
+          }
+        }
       } catch {
         // Ignore when settings:own is not granted yet
       } finally {
         syncingSettings = false
       }
     }
+    const newlyEnabled = nextEnabled.filter((s) => !prevEnabled.has(s))
+    const disabledAny = [...prevEnabled].some((s) => !nextEnabledSet.has(s))
+    if (disabledAny) {
+      await store.unloadDisabledSources(nextEnabledSet)
+    }
     await store.saveConfig(orca.storage)
     scheduleRefreshTimer()
-    await updateStatusBar()
-    if (store.config.enabledSources.some((s) => !prevEnabled.has(s))) {
-      await runScan(false, true)
+    if (newlyEnabled.length > 0) {
+      const { missingShard } = store.ensureSourcesLoaded(newlyEnabled)
+      await runScan(false, true, {
+        onlySources: newlyEnabled,
+        resetCursors: new Set(missingShard)
+      })
+    } else {
+      await updateStatusBar()
+      if (disabledAny) safePost(0)
     }
     return cleanJson(buildSnapshot())
   })

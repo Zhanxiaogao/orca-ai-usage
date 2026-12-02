@@ -184,10 +184,12 @@
     var liveSrcs = SOURCES.filter(function (s) { return S.enabled.has(s.id) })
     var allSelected = liveSrcs.length > 0 && liveSrcs.every(function (s) { return S.sources.has(s.id) })
     $('#chips').innerHTML =
-      '<button class="chip all-chip ' + (allSelected ? '' : 'off') + '" data-src="*">全部</button>' +
+      '<button class="chip all-chip ' + (liveSrcs.length === 0 ? 'dis' : allSelected ? '' : 'off') + '" data-src="*" title="' + (liveSrcs.length === 0 ? '已停用全部数据源，点击前往设置开启' : '查看全部已启用数据源') + '">全部</button>' +
       SOURCES.map(function (s) {
-        var cls = !S.enabled.has(s.id) ? 'dis' : S.sources.has(s.id) ? '' : 'off'
-        return '<button class="chip ' + cls + '" style="--c:' + s.color + '" data-src="' + s.id + '">' +
+        var isEn = S.enabled.has(s.id)
+        var cls = !isEn ? 'dis' : S.sources.has(s.id) ? '' : 'off'
+        var tipAttr = !isEn ? ' title="已停用（跳过后台扫描），点击前往设置重新开启"' : ''
+        return '<button class="chip ' + cls + '" style="--c:' + s.color + '" data-src="' + s.id + '"' + tipAttr + '>' +
           '<span class="cico">' + I.brand(s.id) + '</span><span>' + esc(s.name) + '</span></button>'
       }).join('')
 
@@ -398,7 +400,9 @@
         '<div class="rc"><div class="rt"><span class="rn">' + titleHtml + '</span><span class="rv">' + esc(fmtMetric(g.value)) + '</span></div>' +
         '<div class="rbar"><i style="width:' + Math.min(100, g.pct).toFixed(1) + '%;background:' + col + '"></i></div>' +
         '<div class="rs"><span>' + esc(subText) + '</span><span class="num">' + (S.metric === 'speed' ? (g.cost ? fmtCost(g.cost) : '') : g.pct.toFixed(1) + '%') + '</span></div></div></div>'
-    }).join('') : '<div class="empty">该时间段暂无用量记录</div>'
+    }).join('') : (S.enabled.size === 0
+      ? '<div class="empty">已停用全部数据源，后台扫描已暂停 <button type="button" class="unp-link" data-open-settings="1">前往设置开启</button></div>'
+      : '<div class="empty">该时间段暂无用量记录</div>')
 
     var selDay = S.range === 'custom' && S.from != null && S.from === S.to ? S.from : 0
     $('#heat').innerHTML = window.UsageChart.renderHeatmapHtml(d.heatmap, fmtMetric, isoDate, selDay)
@@ -454,7 +458,9 @@
       '<select class="lsort" id="liveSort" aria-label="排序方式">' + sortOpts.map(function (o) { return '<option value="' + o[0] + '"' + (S.liveSort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>' }).join('') + '</select>' +
       '<button class="chip all-chip ' + (S.liveOnlyAnom ? '' : 'off') + '" style="--c:var(--red)" id="liveErr">' + I.ui('alert') + ' 异常 ' + lv.anomCount + '</button>' +
       '<span class="muted num" style="margin-left:auto">共 ' + lv.total + ' 条</span></div>' +
-      '<div class="card" style="padding:4px 8px"><div class="lcompact">' + (compact || '<div class="empty">该时间段暂无匹配请求</div>') + '</div>' + (rows.length ? table : '') +
+      '<div class="card" style="padding:4px 8px"><div class="lcompact">' + (compact || (S.enabled.size === 0
+        ? '<div class="empty">已停用全部数据源，后台扫描已暂停 <button type="button" class="unp-link" data-open-settings="1">前往设置开启</button></div>'
+        : '<div class="empty">该时间段暂无匹配请求</div>')) + '</div>' + (rows.length ? table : '') +
       (lv.hasMore ? '<div style="text-align:center;padding:8px"><button class="btn" id="liveMore">加载更多</button></div>' : '') + '</div>'
     if (prevFocus) {
       var inp = $('#liveSearch')
@@ -628,12 +634,17 @@
       snap.sources.map(function (s) {
         var meta = SRC[s.id] || { color: '#bd93f9' }
         var on = cfg.enabledSources.indexOf(s.id) >= 0
+        var statText = on
+          ? (s.files + ' 个文件 · ' + s.events.toLocaleString() + ' 条')
+          : '已停用 · 跳过后台扫描'
         return '<div class="srow"><span class="rico" style="--rc:' + meta.color + '">' + I.brand(s.id) + '</span>' +
-          '<div style="flex:1;min-width:0"><div><b>' + esc(s.name) + '</b> <span class="muted">' + s.files + ' 个文件 · ' + s.events.toLocaleString() + ' 条</span></div>' +
+          '<div style="flex:1;min-width:0"><div><b>' + esc(s.name) + '</b> <span class="muted">' + statText + '</span></div>' +
           '<code title="' + esc(s.path) + '">' + esc(s.path) + '</code></div>' +
-          '<button class="sw ' + (on ? 'on' : '') + '" data-en="' + s.id + '"></button></div>'
+          '<button class="sw ' + (on ? 'on' : '') + '" data-en="' + s.id + '" aria-label="' + (on ? '停用 ' : '启用 ') + esc(s.name) + '"></button></div>'
       }).join('') +
-      '<div class="muted" style="margin-top:4px">首次启用按近 180 天扫描，之后按文件字节偏移增量读取</div></div>' +
+      (cfg.enabledSources.length === 0
+        ? '<div class="muted" style="margin-top:4px;color:var(--amber)">当前已停用全部数据源，后台扫描已暂停；开启任一数据源即可恢复统计</div>'
+        : '<div class="muted" style="margin-top:4px">关闭后持久记住并彻底跳过目录扫描；重新开启后立即补扫恢复数据</div>') + '</div>' +
       '<div class="dsec"><h4>货币</h4><div class="seg" id="curSeg"><button data-c="USD" class="' + (cfg.currency === 'USD' ? 'on' : '') + '">USD $</button><button data-c="CNY" class="' + (cfg.currency === 'CNY' ? 'on' : '') + '">CNY ¥</button></div>' +
       '<div class="srow" style="margin-top:6px"><span style="flex:1">汇率：1 USD =</span><input type="number" id="rateIn" value="' + cfg.usdToCny + '" step="0.01" style="width:86px"><span>CNY</span></div></div>' +
       '<div class="dsec"><h4>默认展示视图</h4>' +
@@ -733,10 +744,10 @@
     S.anomDurSec = cfg.anomDurSec != null ? Number(cfg.anomDurSec) : 120
     S.customPrices = cfg.customPrices || {}
     var prevEn = S.enabled
-    S.enabled = new Set(cfg.enabledSources || ['claude', 'codex', 'antigravity', 'gemini'])
+    S.enabled = new Set(Array.isArray(cfg.enabledSources) ? cfg.enabledSources : ['claude', 'codex', 'antigravity', 'gemini'])
     Array.from(S.sources).forEach(function (id) { if (!S.enabled.has(id)) S.sources.delete(id) })
     S.enabled.forEach(function (id) { if (!prevEn.has(id)) S.sources.add(id) })
-    if (!S.sources.size) S.sources = new Set(S.enabled)
+    if (!S.sources.size && S.enabled.size) S.sources = new Set(S.enabled)
   }
 
   function scheduleCountdown() {
@@ -792,12 +803,16 @@
   }
 
   function updateConfig(patch, cb) {
-    req('usage.config.set', patch).then(function (snap) {
+    return req('usage.config.set', patch).then(function (snap) {
       applyConfig(snap.config)
       scheduleCountdown()
       if (drawer.classList.contains('open')) U.renderSettingsHtml(snap)
       fetchAndRender(false)
       if (cb) cb(snap)
+      return snap
+    }).catch(function (err) {
+      toast('保存失败：' + (err && err.message ? err.message : String(err)))
+      if (drawer.classList.contains('open') && S.cfgSnap) U.renderSettingsHtml(S.cfgSnap)
     })
   }
 
@@ -882,9 +897,21 @@
     if (t.closest('[data-close]')) { closePop(); return drawer.classList.remove('open') }
     var enBtn = t.closest('[data-en]')
     if (enBtn) {
+      if (enBtn.disabled) return
       var id = enBtn.dataset.en, cur = new Set(S.enabled)
-      if (cur.has(id)) { if (cur.size === 1) return toast('至少保留一个数据源'); cur.delete(id) } else cur.add(id)
-      return updateConfig({ enabledSources: Array.from(cur) })
+      var enabling = !cur.has(id)
+      var srcName = (U.SRC[id] && U.SRC[id].name) || id
+      if (enabling) {
+        cur.add(id)
+        toast('正在启用并扫描 ' + srcName + '…')
+      } else {
+        cur.delete(id)
+      }
+      enBtn.disabled = true
+      return updateConfig({ enabledSources: Array.from(cur) }, function () {
+        if (enabling) toast('已启用 ' + srcName)
+        else toast(cur.size === 0 ? '已停用全部数据源，后台扫描已暂停' : '已停用 ' + srcName + '（跳过后台扫描）')
+      })
     }
     var cBtn = t.closest('[data-c]')
     if (cBtn) return updateConfig({ currency: cBtn.dataset.c })
@@ -969,10 +996,15 @@
   }
   $('#modelBtn').onclick = function () { pop.classList.contains('open') && $('#ml') ? closePop() : U.openModels() }
   $('#chips').onclick = function (e) {
-    var b = e.target.closest('.chip'); if (!b || b.classList.contains('dis')) return
+    var b = e.target.closest('.chip'); if (!b) return
     var id = b.dataset.src
+    if (b.classList.contains('dis')) {
+      U.openSettings(false)
+      toast(id === '*' ? '已停用全部数据源，可在设置中重新开启' : ((SRC[id] && SRC[id].name) || id) + ' 已停用，可在设置中重新开启')
+      return
+    }
     if (id === '*') S.sources = new Set(S.enabled)
-    else { S.sources.has(id) ? S.sources.delete(id) : S.sources.add(id); if (!S.sources.size) S.sources = new Set(S.enabled) }
+    else { S.sources.has(id) ? S.sources.delete(id) : S.sources.add(id); if (!S.sources.size && S.enabled.size) S.sources = new Set(S.enabled) }
     fetchAndRender(false)
   }
   $('#chips').ondblclick = function (e) {
@@ -1039,6 +1071,7 @@
     U.renderOverview(S.data)
   }
   $('#vLive').onclick = function (e) {
+    if (e.target.closest('[data-open-settings]')) return U.openSettings(false)
     if (e.target.closest('#liveSearch, #liveSort')) return
     var t = e.target.closest('#liveErr') || e.target
     if (t.id === 'liveErr') { S.liveOnlyAnom = !S.liveOnlyAnom; S.liveLimit = 60; return fetchAndRender(false) }
@@ -1065,6 +1098,7 @@
     toast(S.forceWide ? '已开启宽栏布局' : '已恢复自适应布局')
   }
   $('#bd').onclick = function (e) {
+    if (e.target.closest('[data-open-settings]')) return U.openSettings(false)
     var wsBtn = e.target.closest('[data-open-ws]')
     if (wsBtn) {
       e.stopPropagation()
@@ -1241,7 +1275,7 @@
   if (h.indexOf('wide') >= 0) { S.forceWide = true; $('#side').classList.add('wide') }
 
   setInterval(function () {
-    if (S.nextRefreshAt && Date.now() >= S.nextRefreshAt && !S.busy) {
+    if (S.nextRefreshAt && Date.now() >= S.nextRefreshAt + 3000 && !S.busy) {
       U.scheduleCountdown()
       fetchAndRender(false)
     }
