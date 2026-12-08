@@ -6,6 +6,7 @@ import { antigravityAdapter } from './adapters/antigravity.ts'
 import { codexAdapter } from './adapters/codex.ts'
 import { defaultPluginCacheDir } from './store.ts'
 import activate, { deactivate } from './worker.ts'
+import { defaultOrcaAppDataDir } from './worktree.ts'
 
 test('worker scans incremental logs, updates statusBar, persists config, and exports CSV without refusals', async () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-worker-'))
@@ -674,6 +675,117 @@ test('legacy events-v1.json migrates to per-source shards and keeps disabled sou
     await worker.request('usage.config.set', { enabledSources: ['claude', 'codex'] })
     const q2 = await worker.request('usage.query', { range: 'today', metric: 'tokens', groupBy: 'source', tab: 'source' })
     assert.equal(q2.summary.requests, 2)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('worker scans Orca agy-sessions for usage events and active context water with convId deduplication', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-agysess-'))
+  const convId = 'conv-agy-isolated-01'
+  const nowIso = new Date().toISOString()
+
+  // Stale smaller copy under legacy ~/.gemini/antigravity-cli/brain
+  const legacyLogs = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
+  fs.mkdirSync(legacyLogs, { recursive: true })
+  fs.writeFileSync(
+    path.join(legacyLogs, 'transcript_full.jsonl'),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      input_tokens: 1000,
+      cache_read_tokens: 9000,
+      output_tokens: 100,
+      created_at: nowIso
+    }) + '\n'
+  )
+  fs.writeFileSync(
+    path.join(legacyLogs, 'transcript.jsonl'),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50_000,
+      cache_read_tokens: 50_000,
+      output_tokens: 100,
+      created_at: nowIso
+    }) + '\n'
+  )
+
+  // Newer larger active copy under Orca agy-sessions/<hash>/brain
+  const agyLogs = path.join(
+    defaultOrcaAppDataDir(tmpHome),
+    'agy-sessions',
+    'cd4e52abc22c4c2b186c883d3b1d2e69',
+    'brain',
+    convId,
+    '.system_generated',
+    'logs'
+  )
+  fs.mkdirSync(agyLogs, { recursive: true })
+  const headerLine = JSON.stringify({
+    step_index: 0,
+    type: 'USER_INPUT',
+    created_at: nowIso,
+    content: 'Active Workspaces:\n- /Users/demo/orca/workspaces/plugin-usage/seabiscuit\n<USER_REQUEST>\n排查数据未更新\n</USER_REQUEST>'
+  })
+  const step1Line = JSON.stringify({
+    step_index: 1,
+    type: 'PLANNER_RESPONSE',
+    model: 'gemini-4-neon-high',
+    input_tokens: 1000,
+    cache_read_tokens: 9000,
+    output_tokens: 100,
+    created_at: nowIso
+  })
+  const step2Line = JSON.stringify({
+    step_index: 2,
+    type: 'PLANNER_RESPONSE',
+    model: 'gemini-4-neon-high',
+    input_tokens: 150_000,
+    cache_read_tokens: 300_000,
+    output_tokens: 800,
+    created_at: nowIso
+  })
+  fs.writeFileSync(path.join(agyLogs, 'transcript_full.jsonl'), [headerLine, step1Line, step2Line].join('\n') + '\n')
+  fs.writeFileSync(path.join(agyLogs, 'transcript.jsonl'), [headerLine, step1Line, step2Line].join('\n') + '\n')
+
+  const host = mockHost()
+  const worker = await mountWorker(
+    {
+      default: (orca: Parameters<typeof activate>[0]) =>
+        activate(orca, { homeDir: tmpHome, disableNetworkSync: true, disableAutoBoot: true, disableExternalCli: true }),
+      deactivate
+    },
+    { host }
+  )
+
+  try {
+    const ref = await worker.request('usage.refresh')
+    assert.equal(ref.added, 2)
+
+    const q = await worker.request('usage.query', {
+      range: 'today',
+      metric: 'tokens',
+      groupBy: 'source',
+      tab: 'project'
+    })
+    assert.equal(q.summary.requests, 2)
+    assert.equal(q.summary.tokens, 1000 + 9000 + 100 + 150_000 + 300_000 + 800)
+    assert.equal(q.contextWater?.level, 'warning')
+    assert.equal(q.contextWater?.active.length, 1)
+    assert.equal(q.contextWater?.active[0]?.contextTokens, 450_000)
+    assert.equal(q.contextWater?.active[0]?.project, 'plugin-usage')
+
+    const alert = (host.callsOf('statusBar.update') as { id: string; visible?: boolean; tone?: string; text?: string }[])
+      .filter((c) => c.id === 'context-alert')
+      .pop()
+    assert.equal(alert?.visible, true)
+    assert.equal(alert?.tone, 'warning')
+    assert.equal(alert?.text, 'ctx 450k')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

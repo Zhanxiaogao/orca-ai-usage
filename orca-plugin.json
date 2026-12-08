@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ai-usage",
   "name": "AI 用量",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "execution": "trusted-worker",
   "description": "统计本机 Claude Code、Codex、Antigravity 与 Gemini CLI 的 Token 用量、估算费用与生成速度。",
   "license": "MIT",
@@ -76,7 +76,7 @@
       {
         "key": "enableAntigravity",
         "title": "启用 Antigravity 数据源",
-        "description": "关闭后彻底跳过 ~/.gemini/antigravity-cli/brain 目录的扫描、统计与上下文水位读取，重新开启可立即恢复。",
+        "description": "关闭后彻底跳过 ~/.gemini/antigravity-cli/brain 与 Orca agy-sessions 目录的扫描、统计与上下文水位读取，重新开启可立即恢复。",
         "type": "boolean",
         "default": true
       },

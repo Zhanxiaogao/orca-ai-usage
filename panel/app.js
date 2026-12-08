@@ -6,7 +6,7 @@
   var SOURCES = [
     { id: 'claude', name: 'Claude Code', color: 'var(--src-claude)', path: '~/.claude/projects/**/*.jsonl' },
     { id: 'codex', name: 'Codex', color: 'var(--src-codex)', path: '~/.codex/sessions/**/*.jsonl (+Orca codex home)' },
-    { id: 'antigravity', name: 'Antigravity', color: 'var(--src-antigravity)', path: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl' },
+    { id: 'antigravity', name: 'Antigravity', color: 'var(--src-antigravity)', path: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl (+Orca agy-sessions)' },
     { id: 'gemini', name: 'Gemini CLI', color: 'var(--src-gemini)', path: '~/.gemini/tmp/*/chats/*.json' }
   ]
   var SRC = {}

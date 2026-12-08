@@ -9,14 +9,26 @@ export type WorktreeMatch = {
 
 export type WorktreeResolver = (cwd?: string, fallbackBranch?: string) => WorktreeMatch
 
-export function defaultOrcaHistoryPath(homeDir = os.homedir()): string {
+export function defaultOrcaAppDataDir(homeDir = os.homedir()): string {
   if (process.platform === 'darwin') {
-    return path.join(homeDir, 'Library', 'Application Support', 'orca', 'orca-usage-worktree-history.json')
+    return path.join(homeDir, 'Library', 'Application Support', 'orca')
   }
   if (process.platform === 'win32') {
-    return path.join(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'orca', 'orca-usage-worktree-history.json')
+    const base =
+      homeDir !== os.homedir()
+        ? path.join(homeDir, 'AppData', 'Roaming')
+        : process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming')
+    return path.join(base, 'orca')
   }
-  return path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'orca', 'orca-usage-worktree-history.json')
+  const base =
+    homeDir !== os.homedir()
+      ? path.join(homeDir, '.config')
+      : process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config')
+  return path.join(base, 'orca')
+}
+
+export function defaultOrcaHistoryPath(homeDir = os.homedir()): string {
+  return path.join(defaultOrcaAppDataDir(homeDir), 'orca-usage-worktree-history.json')
 }
 
 function parseWorkspacePath(cleanPath: string): { project: string; slug?: string } {

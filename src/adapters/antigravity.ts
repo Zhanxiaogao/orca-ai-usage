@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { UsageEvent } from '../protocol.ts'
+import { defaultOrcaAppDataDir } from '../worktree.ts'
 import { readAntigravityDb } from './antigravity-db.ts'
 import {
   defaultHomeDir,
@@ -10,6 +11,112 @@ import {
   type AdapterParseContext,
   type UsageAdapter
 } from './types.ts'
+
+export type AntigravityTranscriptCandidate = {
+  convId: string
+  filePath: string
+  size: number
+  mtimeMs: number
+}
+
+function statFileSafe(p: string): fs.Stats | null {
+  try {
+    const st = fs.statSync(p)
+    return st.isFile() ? st : null
+  } catch {
+    return null
+  }
+}
+
+export function discoverAntigravityBrainDirs(homeDir = defaultHomeDir()): string[] {
+  const dirs: string[] = []
+  const seen = new Set<string>()
+  const pushIfDir = (p: string): void => {
+    if (seen.has(p)) return
+    try {
+      if (fs.statSync(p).isDirectory()) {
+        seen.add(p)
+        dirs.push(p)
+      }
+    } catch {
+      // Directory does not exist or is unreadable
+    }
+  }
+
+  pushIfDir(path.join(homeDir, '.gemini', 'antigravity-cli', 'brain'))
+
+  const sessionContainers = [
+    path.join(defaultOrcaAppDataDir(homeDir), 'agy-sessions'),
+    path.join(homeDir, '.gemini', 'antigravity-cli', 'orca-sessions')
+  ]
+  for (const container of sessionContainers) {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(container, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const d of entries) {
+      if (!d.isDirectory() || d.name.startsWith('.')) continue
+      pushIfDir(path.join(container, d.name, 'brain'))
+    }
+  }
+  return dirs
+}
+
+function isBetterTranscript(
+  next: AntigravityTranscriptCandidate,
+  prev: AntigravityTranscriptCandidate,
+  preferCompact: boolean
+): boolean {
+  if (preferCompact && path.basename(next.filePath) !== path.basename(prev.filePath)) {
+    return next.mtimeMs > prev.mtimeMs || (next.mtimeMs === prev.mtimeMs && next.size > prev.size)
+  }
+  return next.size > prev.size || (next.size === prev.size && next.mtimeMs > prev.mtimeMs)
+}
+
+export function discoverAntigravityTranscripts(
+  homeDir = defaultHomeDir(),
+  opts?: { preferCompact?: boolean; minMtimeMs?: number }
+): AntigravityTranscriptCandidate[] {
+  const preferCompact = Boolean(opts?.preferCompact)
+  const minMtimeMs = opts?.minMtimeMs ?? 0
+  const bestByConv = new Map<string, AntigravityTranscriptCandidate>()
+
+  for (const brainDir of discoverAntigravityBrainDirs(homeDir)) {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(brainDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const d of entries) {
+      if (!d.isDirectory() || d.name.startsWith('.')) continue
+      const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
+      let targetFile = path.join(logsDir, preferCompact ? 'transcript.jsonl' : 'transcript_full.jsonl')
+      let st = statFileSafe(targetFile)
+      if (!st && preferCompact) {
+        targetFile = path.join(logsDir, 'transcript_full.jsonl')
+        st = statFileSafe(targetFile)
+      }
+      if (!st) continue
+      if (minMtimeMs > 0 && st.mtimeMs < minMtimeMs) continue
+
+      const candidate: AntigravityTranscriptCandidate = {
+        convId: d.name,
+        filePath: targetFile,
+        size: st.size,
+        mtimeMs: st.mtimeMs
+      }
+      const key = d.name.toLowerCase()
+      const prev = bestByConv.get(key)
+      if (!prev || isBetterTranscript(candidate, prev, preferCompact)) {
+        bestByConv.set(key, candidate)
+      }
+    }
+  }
+  return [...bestByConv.values()]
+}
 
 function extractWorkspaceFromText(text: string): string | undefined {
   const m1 = text.match(/Active Workspaces:\s*\n-\s*([^\r\n"<]+)/)
@@ -21,22 +128,10 @@ function extractWorkspaceFromText(text: string): string | undefined {
 export const antigravityAdapter: UsageAdapter = {
   id: 'antigravity',
   name: 'Antigravity',
-  displayPath: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl',
+  displayPath: '~/.gemini/antigravity-cli/brain/*/…/transcript_full.jsonl (+Orca agy-sessions)',
   supportsIncremental: true,
   discoverFiles(homeDir = defaultHomeDir()): string[] {
-    const brainDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
-    if (!fs.existsSync(brainDir)) return []
-    const out: string[] = []
-    try {
-      for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
-        if (!d.isDirectory() || d.name.startsWith('.')) continue
-        const tf = path.join(brainDir, d.name, '.system_generated', 'logs', 'transcript_full.jsonl')
-        if (fs.existsSync(tf)) out.push(tf)
-      }
-    } catch {
-      return out
-    }
-    return out
+    return discoverAntigravityTranscripts(homeDir).map((item) => item.filePath)
   },
   parseChunk(content: string, _offset: number, ctx: AdapterParseContext): UsageEvent[] {
     const normPath = ctx.filePath.replace(/\\/g, '/')

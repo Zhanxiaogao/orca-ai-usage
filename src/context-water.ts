@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { discoverAntigravityTranscripts } from './adapters/antigravity.ts'
 import { readAntigravityDb } from './adapters/antigravity-db.ts'
 import { defaultHomeDir, parseIsoMs } from './adapters/types.ts'
 import { isPathInside, normFsPath, sessionPrefix, type OrcaAgentSnapshot } from './orca-agents.ts'
@@ -86,42 +87,20 @@ const agySessionCache = new Map<
   { mtimeMs: number; size: number; item: ActiveSessionContext | null }
 >()
 
-function statFileSafe(p: string): fs.Stats | null {
-  try {
-    return fs.statSync(p)
-  } catch {
-    return null
-  }
-}
-
 function scanAntigravityActiveSessions(
   homeDir: string,
   cutoffTs: number,
   resolveWorktree: WorktreeResolver
 ): ActiveSessionContext[] {
-  const brainDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
   const out: ActiveSessionContext[] = []
-  let entries: fs.Dirent[] = []
-  try {
-    entries = fs.readdirSync(brainDir, { withFileTypes: true })
-  } catch {
-    return out
-  }
+  const candidates = discoverAntigravityTranscripts(homeDir, { preferCompact: true, minMtimeMs: cutoffTs })
 
-  for (const d of entries) {
-    if (!d.isDirectory() || d.name.startsWith('.')) continue
-    const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
-    const compactFile = path.join(logsDir, 'transcript.jsonl')
-    let targetFile = compactFile
-    let st = statFileSafe(compactFile)
-    if (!st) {
-      targetFile = path.join(logsDir, 'transcript_full.jsonl')
-      st = statFileSafe(targetFile)
-    }
-    if (!st || st.mtimeMs < cutoffTs || st.size <= 0) continue
+  for (const cand of candidates) {
+    if (cand.size <= 0) continue
+    const targetFile = cand.filePath
 
     const hit = agySessionCache.get(targetFile)
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    if (hit && hit.mtimeMs === cand.mtimeMs && hit.size === cand.size) {
       if (hit.item && hit.item.ts >= cutoffTs) out.push(hit.item)
       continue
     }
@@ -130,9 +109,9 @@ function scanAntigravityActiveSessions(
     let fd = -1
     try {
       fd = fs.openSync(targetFile, 'r')
-      const head = readSliceUtf8(fd, 0, Math.min(st.size, HEAD_READ_BYTES))
-      const tailOffset = Math.max(0, st.size - TAIL_READ_BYTES)
-      const tail = readSliceUtf8(fd, tailOffset, st.size - tailOffset)
+      const head = readSliceUtf8(fd, 0, Math.min(cand.size, HEAD_READ_BYTES))
+      const tailOffset = Math.max(0, cand.size - TAIL_READ_BYTES)
+      const tail = readSliceUtf8(fd, tailOffset, cand.size - tailOffset)
       const lines = tail.split('\n')
       if (tailOffset > 0 && lines.length > 1) lines.shift()
 
@@ -149,15 +128,15 @@ function scanAntigravityActiveSessions(
         const hasTokens = row.input_tokens != null || row.cache_read_tokens != null
         if (!isPlanner && !hasTokens) continue
 
-        const rowTs = parseIsoMs(row.created_at) || st.mtimeMs
+        const rowTs = parseIsoMs(row.created_at) || cand.mtimeMs
         if (rowTs < cutoffTs) break
         const ctxTokens = Math.max(0, Number(row.input_tokens || 0)) + Math.max(0, Number(row.cache_read_tokens || 0))
         if (ctxTokens <= 0) continue
 
-        const cwd = extractHeadWorkspace(head) || readAntigravityDb(targetFile, d.name).cwd
+        const cwd = extractHeadWorkspace(head) || readAntigravityDb(targetFile, cand.convId).cwd
         const wt = resolveWorktree(cwd)
         const title = extractShortTitle(head)
-        const session = d.name.slice(0, 12)
+        const session = cand.convId.slice(0, 12)
         found = {
           key: `antigravity:${session}`,
           source: 'antigravity',
@@ -174,7 +153,7 @@ function scanAntigravityActiveSessions(
         break
       }
       if (agySessionCache.size > 256) agySessionCache.clear()
-      agySessionCache.set(targetFile, { mtimeMs: st.mtimeMs, size: st.size, item: found })
+      agySessionCache.set(targetFile, { mtimeMs: cand.mtimeMs, size: cand.size, item: found })
     } catch {
       // Ignore transient read errors while a transcript is being written
     } finally {

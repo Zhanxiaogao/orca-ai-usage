@@ -1,13 +1,14 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { antigravityAdapter } from './adapters/antigravity.ts'
+import { antigravityAdapter, discoverAntigravityBrainDirs } from './adapters/antigravity.ts'
 import { claudeAdapter } from './adapters/claude.ts'
 import { codexAdapter, dedupeCodexSessionFiles } from './adapters/codex.ts'
 import { geminiAdapter } from './adapters/gemini.ts'
 import { normalizeModelName } from './adapters/types.ts'
-import { createWorktreeResolver } from './worktree.ts'
+import { createWorktreeResolver, defaultOrcaAppDataDir } from './worktree.ts'
 
 function makeTmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-test-'))
@@ -285,4 +286,127 @@ test('scanAdapterFiles reads sanitized real-format fixtures incrementally and re
   })
   assert.equal(gemRes.events.length, 1)
   fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+function encodeVarint(value: number): number[] {
+  const bytes: number[] = []
+  let v = BigInt(value)
+  while (v >= 0x80n) {
+    bytes.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  bytes.push(Number(v))
+  return bytes
+}
+
+function encodeTimestampField(fieldNum: number, ms: number): Buffer {
+  const sec = Math.floor(ms / 1000)
+  const nanos = (ms % 1000) * 1_000_000
+  const inner = Buffer.from([
+    ...encodeVarint((1 << 3) | 0),
+    ...encodeVarint(sec),
+    ...encodeVarint((2 << 3) | 0),
+    ...encodeVarint(nanos)
+  ])
+  return Buffer.concat([Buffer.from([...encodeVarint((fieldNum << 3) | 2), ...encodeVarint(inner.length)]), inner])
+}
+
+test('antigravityAdapter discovers Orca agy-sessions and orca-sessions, deduplicates convId, and reads session DB timings', () => {
+  const tmpHome = makeTmpDir()
+  try {
+    const writeTranscript = (baseBrain: string, convId: string, content: string): string => {
+      const p = path.join(baseBrain, convId, '.system_generated', 'logs', 'transcript_full.jsonl')
+      fs.mkdirSync(path.dirname(p), { recursive: true })
+      fs.writeFileSync(p, content)
+      return p
+    }
+
+    const legacyBrain = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain')
+    const agySessionRoot = path.join(defaultOrcaAppDataDir(tmpHome), 'agy-sessions', 'session-hash-01')
+    const agyBrain = path.join(agySessionRoot, 'brain')
+    const orcaCompatBrain = path.join(tmpHome, '.gemini', 'antigravity-cli', 'orca-sessions', 'compat-01', 'brain')
+
+    const legacyOnly = writeTranscript(legacyBrain, 'conv-legacy-only', '{"step_index":0}\n')
+    writeTranscript(legacyBrain, 'conv-shared', '{"step_index":0}\n')
+    const agyShared = writeTranscript(
+      agyBrain,
+      'conv-shared',
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T02:00:00.000Z' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T02:00:05.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 4000,
+          cache_read_tokens: 32000,
+          output_tokens: 320
+        })
+      ].join('\n') + '\n'
+    )
+
+    // Equal-size conflict: newer mtime must win
+    const eqOld = writeTranscript(orcaCompatBrain, 'conv-same-size', '{"step_index":0,"tag":"aaa"}\n')
+    const eqNew = writeTranscript(agyBrain, 'conv-same-size', '{"step_index":0,"tag":"bbb"}\n')
+    const tOld = new Date('2026-12-08T01:00:00Z')
+    const tNew = new Date('2026-12-08T02:00:00Z')
+    fs.utimesSync(eqOld, tOld, tOld)
+    fs.utimesSync(eqNew, tNew, tNew)
+
+    const compatOnly = writeTranscript(orcaCompatBrain, 'conv-compat-only', '{"step_index":0}\n')
+
+    const brainDirs = discoverAntigravityBrainDirs(tmpHome)
+    assert.equal(brainDirs.length, 3)
+    assert.ok(brainDirs.includes(legacyBrain))
+    assert.ok(brainDirs.includes(agyBrain))
+    assert.ok(brainDirs.includes(orcaCompatBrain))
+
+    const discovered = antigravityAdapter.discoverFiles(tmpHome)
+    assert.equal(discovered.length, 4)
+    assert.ok(discovered.includes(legacyOnly))
+    assert.ok(discovered.includes(agyShared))
+    assert.ok(discovered.includes(eqNew))
+    assert.ok(discovered.includes(compatOnly))
+
+    // Create conversations/conv-shared.db inside agy-sessions/<hash>/ and verify readAntigravityDb resolves it
+    const convDir = path.join(agySessionRoot, 'conversations')
+    fs.mkdirSync(convDir, { recursive: true })
+    const dbPath = path.join(convDir, 'conv-shared.db')
+    const req = createRequire(import.meta.url)
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const db = new DatabaseSync(dbPath)
+    const startMs = Date.parse('2026-12-08T02:00:01.000Z')
+    const metaBuf = Buffer.concat([
+      encodeTimestampField(1, startMs),
+      encodeTimestampField(6, startMs + 1500),
+      encodeTimestampField(7, startMs + 4200)
+    ])
+    try {
+      db.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)')
+      db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run(
+        'main',
+        Buffer.from('workspace=file:///Users/demo/orca/workspaces/my-app/feat-agy\n', 'utf8')
+      )
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, metaBuf)
+    } finally {
+      db.close()
+    }
+
+    const evs = antigravityAdapter.parseChunk(fs.readFileSync(agyShared, 'utf8'), 0, {
+      filePath: agyShared,
+      homeDir: tmpHome,
+      resolveWorktree: createWorktreeResolver(path.join(tmpHome, 'none.json')),
+      meta: {}
+    })
+    assert.equal(evs.length, 1)
+    assert.equal(evs[0].cwd, '/Users/demo/orca/workspaces/my-app/feat-agy')
+    assert.equal(evs[0].project, 'my-app')
+    assert.equal(evs[0].branch, 'feat-agy')
+    assert.equal(evs[0].ts, startMs)
+    assert.equal(evs[0].ttftMs, 1500)
+    assert.equal(evs[0].durMs, 4200)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
 })
