@@ -3,7 +3,20 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 
 export type StepTiming = { startMs?: number; ttftMs?: number; durMs?: number }
-export type AgyDbInfo = { cwd?: string; timings: Map<number, StepTiming> }
+export type AgyDbInfo = {
+  cwd?: string
+  timings: Map<number, StepTiming>
+  exists?: boolean
+  hotWal?: boolean
+  sig?: string
+}
+export type AgyDbFileState = {
+  exists: boolean
+  sig: string
+  hotWal: boolean
+  sortKey: number
+  totalSize: number
+}
 
 function readVarint(buf: Uint8Array, pos: number): [number, number] {
   let res = 0n
@@ -68,22 +81,77 @@ function parseStepMetadata(buf: Uint8Array): StepTiming {
   }
 }
 
-const dbMemo = new Map<string, { sig: number; info: AgyDbInfo }>()
+const WAL_HOT_MS = 1500
+const DB_MEMO_MAX = 512
+const dbMemo = new Map<string, { sig: string; info: AgyDbInfo }>()
 
-export function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
-  const timings = new Map<number, StepTiming>()
-  const dbPath = path.resolve(path.dirname(transcriptPath), '../../../../conversations', `${convId}.db`)
-  if (!fs.existsSync(dbPath)) return { timings }
+function statBigIntSafe(p: string): fs.BigIntStats | null {
   try {
-    const dbStat = fs.statSync(dbPath)
-    const walPath = `${dbPath}-wal`
-    const walMtime = fs.existsSync(walPath) ? fs.statSync(walPath).mtimeMs : 0
-    if (walMtime > 0 && Date.now() - walMtime < 1500) {
-      return dbMemo.get(dbPath)?.info ?? { timings }
+    const st = fs.statSync(p, { bigint: true })
+    return st.isFile() ? st : null
+  } catch {
+    return null
+  }
+}
+
+export function statAntigravityDbFile(dbPath: string, now = Date.now()): AgyDbFileState {
+  const dbStat = statBigIntSafe(dbPath)
+  if (!dbStat) return { exists: false, sig: '', hotWal: false, sortKey: 0, totalSize: 0 }
+  const walStat = statBigIntSafe(`${dbPath}-wal`)
+  const dbMtimeMs = Number(dbStat.mtimeNs) / 1e6
+  const walMtimeMs = walStat ? Number(walStat.mtimeNs) / 1e6 : 0
+  const walMtimeNs = walStat ? walStat.mtimeNs : 0n
+  const walSize = walStat ? walStat.size : 0n
+  const hotWal = walMtimeMs > 0 && now - walMtimeMs < WAL_HOT_MS
+  const sig = `${dbStat.mtimeNs}:${dbStat.size}:${walMtimeNs}:${walSize}`
+  return {
+    exists: true,
+    sig,
+    hotWal,
+    sortKey: Math.max(dbMtimeMs, walMtimeMs),
+    totalSize: Number(dbStat.size + walSize)
+  }
+}
+
+export function findAntigravityDbFile(
+  convId: string,
+  brainDirs: readonly string[],
+  now = Date.now()
+): { dbPath: string; state: AgyDbFileState } | null {
+  let best: { dbPath: string; state: AgyDbFileState } | null = null
+  const seen = new Set<string>()
+  for (const brainDir of brainDirs) {
+    const dbPath = path.resolve(brainDir, '..', 'conversations', `${convId}.db`)
+    if (seen.has(dbPath)) continue
+    seen.add(dbPath)
+    const state = statAntigravityDbFile(dbPath, now)
+    if (!state.exists) continue
+    if (
+      !best ||
+      state.sortKey > best.state.sortKey ||
+      (state.sortKey === best.state.sortKey && state.totalSize > best.state.totalSize)
+    ) {
+      best = { dbPath, state }
     }
-    const sig = Math.round(dbStat.mtimeMs + walMtime)
-    const hit = dbMemo.get(dbPath)
-    if (hit && hit.sig === sig) return hit.info
+  }
+  return best
+}
+
+export function readAntigravityDbFile(dbPath: string, now = Date.now()): AgyDbInfo {
+  const timings = new Map<number, StepTiming>()
+  const state = statAntigravityDbFile(dbPath, now)
+  if (!state.exists) {
+    dbMemo.delete(dbPath)
+    return { timings, exists: false }
+  }
+  if (state.hotWal) {
+    const prev = dbMemo.get(dbPath)?.info
+    return prev ? { ...prev, exists: true, hotWal: true } : { timings, exists: true, hotWal: true }
+  }
+  const hit = dbMemo.get(dbPath)
+  if (hit && hit.sig === state.sig) return hit.info
+
+  try {
     const req = createRequire(import.meta.url)
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
     const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
@@ -102,10 +170,16 @@ export function readAntigravityDb(transcriptPath: string, convId: string): AgyDb
     } finally {
       db.close()
     }
-    const info: AgyDbInfo = { cwd, timings }
-    dbMemo.set(dbPath, { sig, info })
+    const info: AgyDbInfo = { cwd, timings, exists: true, hotWal: false, sig: state.sig }
+    if (dbMemo.size >= DB_MEMO_MAX && !dbMemo.has(dbPath)) dbMemo.clear()
+    dbMemo.set(dbPath, { sig: state.sig, info })
     return info
   } catch {
-    return { timings }
+    return { timings, exists: true, hotWal: false }
   }
+}
+
+export function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
+  const dbPath = path.resolve(path.dirname(transcriptPath), '../../../../conversations', `${convId}.db`)
+  return readAntigravityDbFile(dbPath)
 }

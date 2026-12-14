@@ -3,12 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import type { StorageApi } from 'orca/host'
 import type { JsonValue } from 'orca/worker'
+import type { AgyTimingPatch } from './adapters/antigravity.ts'
 import type { PriceCatalog } from './pricing.ts'
 import { ALL_SOURCES, DEFAULT_CONFIG, type SourceId, type UsageConfig, type UsageEvent } from './protocol.ts'
 import type { CursorMap } from './scanner.ts'
 
 const DAY_MS = 86_400_000
 export const RETENTION_DAYS = 180
+export const ANTIGRAVITY_TIMING_SCHEMA_VERSION = 2
 const KEY_CONFIG = 'usage:config:v1'
 const PRUNE_INTERVAL_MS = 60_000
 let tmpWriteSeq = 0
@@ -78,6 +80,7 @@ export class UsageStore {
   private sortedCache: UsageEvent[] | null = null
   private loadedSources = new Set<SourceId>()
   private dirtySources = new Set<SourceId>()
+  private antigravityTimingVersion = ANTIGRAVITY_TIMING_SCHEMA_VERSION
   private saveChain: Promise<void> = Promise.resolve()
   private lastPruneAt = 0
   public hasPersistedConfig = false
@@ -103,9 +106,12 @@ export class UsageStore {
   }
 
   private loadShardIntoMemory(src: SourceId): boolean {
-    const doc = readJsonSafe<{ updatedAt?: number; events?: UsageEvent[] }>(this.shardFile(src))
+    const doc = readJsonSafe<{ updatedAt?: number; timingSchemaVersion?: number; events?: UsageEvent[] }>(this.shardFile(src))
     if (!doc || !Array.isArray(doc.events)) return false
     if (doc.updatedAt && doc.updatedAt > this.updatedAt) this.updatedAt = doc.updatedAt
+    if (src === 'antigravity') {
+      this.antigravityTimingVersion = Number(doc.timingSchemaVersion || 1)
+    }
     for (const ev of doc.events) {
       if (ev?.id && ev.source === src) this.byId.set(ev.id, ev)
     }
@@ -128,8 +134,15 @@ export class UsageStore {
       grouped[ev.source].push(ev)
       if (enabledSet.has(ev.source)) this.byId.set(ev.id, ev)
     }
+    const agyVersion = grouped.antigravity.length > 0 ? 1 : ANTIGRAVITY_TIMING_SCHEMA_VERSION
+    if (enabledSet.has('antigravity')) this.antigravityTimingVersion = agyVersion
     for (const src of ALL_SOURCES) {
-      writeJsonAtomic(this.shardFile(src), { updatedAt, events: grouped[src] })
+      const payload: { updatedAt: number; timingSchemaVersion?: number; events: UsageEvent[] } = {
+        updatedAt,
+        events: grouped[src]
+      }
+      if (src === 'antigravity') payload.timingSchemaVersion = agyVersion
+      writeJsonAtomic(this.shardFile(src), payload)
       if (enabledSet.has(src)) this.loadedSources.add(src)
     }
     this.sortedCache = null
@@ -280,6 +293,42 @@ export class UsageStore {
 
   hasNew(id: string): boolean { return this.newIds.has(id) }
   clearNewMarks(): void { this.newIds.clear() }
+  hasDirtySources(): boolean { return this.dirtySources.size > 0 }
+
+  needsAntigravityTimingMigration(): boolean {
+    return this.loadedSources.has('antigravity') && this.antigravityTimingVersion < ANTIGRAVITY_TIMING_SCHEMA_VERSION
+  }
+
+  markAntigravityTimingMigrated(): void {
+    if (this.antigravityTimingVersion < ANTIGRAVITY_TIMING_SCHEMA_VERSION) {
+      this.antigravityTimingVersion = ANTIGRAVITY_TIMING_SCHEMA_VERSION
+      this.dirtySources.add('antigravity')
+    }
+  }
+
+  patchAntigravityTimings(patches: readonly AgyTimingPatch[]): number {
+    let updated = 0
+    for (const p of patches) {
+      const prev = this.byId.get(p.id)
+      if (!prev || prev.source !== 'antigravity') continue
+      const nextTtft = p.ttftMs !== undefined ? p.ttftMs : prev.ttftMs
+      const nextDur = p.clearDur ? undefined : p.durMs !== undefined ? p.durMs : prev.durMs
+      if (nextTtft === prev.ttftMs && nextDur === prev.durMs) continue
+      const next: UsageEvent = { ...prev }
+      if (nextTtft !== undefined) next.ttftMs = nextTtft
+      else delete next.ttftMs
+      if (nextDur !== undefined) next.durMs = nextDur
+      else delete next.durMs
+      this.byId.set(p.id, next)
+      this.dirtySources.add('antigravity')
+      updated++
+    }
+    if (updated > 0) {
+      this.sortedCache = null
+      this.updatedAt = Date.now()
+    }
+    return updated
+  }
 
   async saveConfig(storage: StorageApi): Promise<void> {
     this.hasPersistedConfig = true
@@ -303,7 +352,7 @@ export class UsageStore {
     this.dirtySources.clear()
     const cursorsSnap = JSON.parse(JSON.stringify(this.cursors)) as CursorMap
     const updatedAtSnap = this.updatedAt
-    const shards: { file: string; payload: { updatedAt: number; events: UsageEvent[] } }[] = []
+    const shards: { file: string; payload: { updatedAt: number; timingSchemaVersion?: number; events: UsageEvent[] } }[] = []
     if (dirty.length > 0) {
       const dirtySet = new Set<SourceId>(dirty)
       const bySrc = new Map<SourceId, UsageEvent[]>()
@@ -312,7 +361,12 @@ export class UsageStore {
         if (dirtySet.has(ev.source)) bySrc.get(ev.source)!.push(ev)
       }
       for (const [src, evs] of bySrc) {
-        shards.push({ file: this.shardFile(src), payload: { updatedAt: updatedAtSnap, events: evs } })
+        const payload: { updatedAt: number; timingSchemaVersion?: number; events: UsageEvent[] } = {
+          updatedAt: updatedAtSnap,
+          events: evs
+        }
+        if (src === 'antigravity') payload.timingSchemaVersion = this.antigravityTimingVersion
+        shards.push({ file: this.shardFile(src), payload })
       }
     }
     const cursorFile = this.cacheFile('cursors-v1.json')

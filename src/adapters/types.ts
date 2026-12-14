@@ -16,7 +16,6 @@ export type CursorMeta = {
   lastReqId?: string
   lastReqTs?: number
   lastReqModel?: string
-  prevStepTs?: number
 }
 
 export type AdapterParseContext = {

@@ -1,10 +1,11 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { antigravityAdapter } from './adapters/antigravity.ts'
 import { codexAdapter } from './adapters/codex.ts'
-import { defaultPluginCacheDir } from './store.ts'
+import { ANTIGRAVITY_TIMING_SCHEMA_VERSION, defaultPluginCacheDir } from './store.ts'
 import activate, { deactivate } from './worker.ts'
 import { defaultOrcaAppDataDir } from './worktree.ts'
 
@@ -795,6 +796,291 @@ test('worker scans Orca agy-sessions for usage events and active context water w
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+function encodeVarint(value: number): number[] {
+  const bytes: number[] = []
+  let v = BigInt(value)
+  while (v >= 0x80n) {
+    bytes.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  bytes.push(Number(v))
+  return bytes
+}
+
+function encodeTimestampField(fieldNum: number, ms: number): Buffer {
+  const sec = Math.floor(ms / 1000)
+  const nanos = (ms % 1000) * 1_000_000
+  const inner = Buffer.from([
+    ...encodeVarint((1 << 3) | 0),
+    ...encodeVarint(sec),
+    ...encodeVarint((2 << 3) | 0),
+    ...encodeVarint(nanos)
+  ])
+  return Buffer.concat([Buffer.from([...encodeVarint((fieldNum << 3) | 2), ...encodeVarint(inner.length)]), inner])
+}
+
+function writeAgyStepDb(
+  dbPath: string,
+  steps: { idx: number; startMs: number; firstMs?: number; endMs?: number }[]
+): void {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+  const req = createRequire(import.meta.url)
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)')
+    db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB)')
+    const stmt = db.prepare('INSERT OR REPLACE INTO steps (idx, metadata) VALUES (?, ?)')
+    for (const s of steps) {
+      const parts: Buffer[] = [encodeTimestampField(1, s.startMs)]
+      if (s.firstMs != null) parts.push(encodeTimestampField(6, s.firstMs))
+      if (s.endMs != null) parts.push(encodeTimestampField(7, s.endMs))
+      stmt.run(s.idx, Buffer.concat(parts))
+    }
+  } finally {
+    db.close()
+  }
+}
+
+test('worker backfills Antigravity ttftMs and durMs after DB flushes without producing fake slow anomalies', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-backfill-'))
+  const convId = 'conv-late-wal-01'
+  const agyRoot = path.join(defaultOrcaAppDataDir(tmpHome), 'agy-sessions', 'sess-backfill-01')
+  const logsDir = path.join(agyRoot, 'brain', convId, '.system_generated', 'logs')
+  fs.mkdirSync(logsDir, { recursive: true })
+
+  const now = Date.now()
+  const t1 = now - 320_000
+  const t2 = t1 + 295_000 // 295s idle gap before next reply
+  fs.writeFileSync(
+    path.join(logsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t1).toISOString(),
+        model: 'gemini-4-neon-high',
+        input_tokens: 1500,
+        cache_read_tokens: 8000,
+        output_tokens: 300
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(t1 + 1000).toISOString()
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t2).toISOString(),
+        model: 'gemini-4-neon-high',
+        input_tokens: 2000,
+        cache_read_tokens: 12_000,
+        output_tokens: 600
+      })
+    ].join('\n') + '\n'
+  )
+
+  const worker = await mountWorker(
+    {
+      default: (orca: Parameters<typeof activate>[0]) =>
+        activate(orca, { homeDir: tmpHome, disableNetworkSync: true, disableAutoBoot: true, disableExternalCli: true }),
+      deactivate
+    },
+    { host: mockHost() }
+  )
+
+  try {
+    // 1. Initial scan before DB flushes: no fake 295s duration, no "超慢" anomaly
+    const ref1 = await worker.request('usage.refresh')
+    assert.equal(ref1.added, 2)
+
+    const q1 = await worker.request('usage.query', { range: '24h', metric: 'tokens', groupBy: 'source', tab: 'source' })
+    const row3Before = q1.live.rows.find((r) => r.id === `antigravity:${convId}:3`)
+    assert.ok(row3Before)
+    assert.equal(row3Before.durMs, undefined)
+    assert.equal(row3Before.ttftMs, undefined)
+    assert.ok(!row3Before.anomalies.includes('超慢'))
+
+    // 2. DB later flushes true timings while transcript_full.jsonl stays untouched
+    const dbPath = path.join(agyRoot, 'conversations', `${convId}.db`)
+    writeAgyStepDb(dbPath, [
+      { idx: 1, startMs: t1, firstMs: t1 + 1200, endMs: t1 + 8500 },
+      { idx: 3, startMs: t2, firstMs: t2 + 1400, endMs: t2 + 10_000 }
+    ])
+
+    const ref2 = await worker.request('usage.refresh')
+    assert.equal(ref2.added, 0)
+
+    const q2 = await worker.request('usage.query', { range: '24h', metric: 'tokens', groupBy: 'source', tab: 'source' })
+    const row1After = q2.live.rows.find((r) => r.id === `antigravity:${convId}:1`)
+    const row3After = q2.live.rows.find((r) => r.id === `antigravity:${convId}:3`)
+    assert.equal(row1After?.ttftMs, 1200)
+    assert.equal(row1After?.durMs, 8500)
+    assert.equal(row3After?.ttftMs, 1400)
+    assert.equal(row3After?.durMs, 10_000)
+    assert.ok(!row3After?.anomalies.includes('超慢'))
+
+    // Persisted shard contains the backfilled timings and schema version
+    const shard = JSON.parse(fs.readFileSync(path.join(defaultPluginCacheDir(tmpHome), 'events-antigravity-v1.json'), 'utf8'))
+    assert.equal(shard.timingSchemaVersion, ANTIGRAVITY_TIMING_SCHEMA_VERSION)
+    assert.equal(shard.events.find((e: { id: string }) => e.id === `antigravity:${convId}:3`)?.durMs, 10_000)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('worker migrates legacy cached fake fallbackDur once without repeating full historical DB scans', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-legacy-dur-'))
+  const cacheDir = defaultPluginCacheDir(tmpHome)
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  const now = Date.now()
+  const oldTs = now - 48 * 3_600_000 // 48h ago (outside 24h incremental backfill window)
+  const agyRoot = path.join(tmpHome, '.gemini', 'antigravity-cli')
+  fs.mkdirSync(path.join(agyRoot, 'brain'), { recursive: true })
+
+  // DB 1: has real timing (27.2s) to replace fake 123.7s
+  writeAgyStepDb(path.join(agyRoot, 'conversations', 'conv-mig-truth.db'), [
+    { idx: 1, startMs: oldTs, firstMs: oldTs + 1500, endMs: oldTs + 27_200 }
+  ])
+  // DB 2: exists, but step 1 has no endMs -> fake 295s must be cleared
+  const noDurDbPath = path.join(agyRoot, 'conversations', 'conv-mig-nodur.db')
+  writeAgyStepDb(noDurDbPath, [{ idx: 1, startMs: oldTs + 1000 }])
+  // DB 3 (conv-mig-nodb): missing entirely -> fake 210s must be cleared
+
+  // Write legacy v0.1.8 shard (no timingSchemaVersion)
+  fs.writeFileSync(
+    path.join(cacheDir, 'events-antigravity-v1.json'),
+    JSON.stringify({
+      updatedAt: oldTs + 5000,
+      events: [
+        {
+          id: 'antigravity:conv-mig-truth:1',
+          ts: oldTs,
+          source: 'antigravity',
+          model: 'gemini-4-neon',
+          project: 'demo',
+          session: 'conv-mig-tru',
+          input: 1000,
+          cached: 5000,
+          cacheWrite: 0,
+          output: 400,
+          reasoning: 0,
+          durMs: 123_700,
+          status: 'ok'
+        },
+        {
+          id: 'antigravity:conv-mig-nodur:1',
+          ts: oldTs + 1000,
+          source: 'antigravity',
+          model: 'gemini-4-neon',
+          project: 'demo',
+          session: 'conv-mig-nod',
+          input: 1000,
+          cached: 5000,
+          cacheWrite: 0,
+          output: 400,
+          reasoning: 0,
+          durMs: 295_000,
+          status: 'ok'
+        },
+        {
+          id: 'antigravity:conv-mig-nodb:1',
+          ts: oldTs + 2000,
+          source: 'antigravity',
+          model: 'gemini-4-neon',
+          project: 'demo',
+          session: 'conv-mig-nob',
+          input: 1000,
+          cached: 5000,
+          cacheWrite: 0,
+          output: 400,
+          reasoning: 0,
+          durMs: 210_000,
+          status: 'ok'
+        },
+        {
+          id: 'antigravity:conv-mig-good:1',
+          ts: oldTs + 3000,
+          source: 'antigravity',
+          model: 'gemini-4-neon',
+          project: 'demo',
+          session: 'conv-mig-goo',
+          input: 1000,
+          cached: 5000,
+          cacheWrite: 0,
+          output: 400,
+          reasoning: 0,
+          ttftMs: 1100,
+          durMs: 15_000,
+          status: 'ok'
+        }
+      ]
+    })
+  )
+
+  const makeMod = () => ({
+    default: (orca: Parameters<typeof activate>[0]) =>
+      activate(orca, { homeDir: tmpHome, disableNetworkSync: true, disableAutoBoot: true, disableExternalCli: true }),
+    deactivate
+  })
+
+  try {
+    const w1 = await mountWorker(makeMod(), { host: mockHost() })
+    try {
+      await w1.request('usage.refresh')
+      const q1 = await w1.request('usage.query', { range: '7d', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      const byId = new Map(q1.live.rows.map((r) => [r.id, r]))
+
+      assert.equal(byId.get('antigravity:conv-mig-truth:1')?.ttftMs, 1500)
+      assert.equal(byId.get('antigravity:conv-mig-truth:1')?.durMs, 27_200)
+      assert.ok(!byId.get('antigravity:conv-mig-truth:1')?.anomalies.includes('超慢'))
+
+      assert.equal(byId.get('antigravity:conv-mig-nodur:1')?.durMs, undefined)
+      assert.ok(!byId.get('antigravity:conv-mig-nodur:1')?.anomalies.includes('超慢'))
+
+      assert.equal(byId.get('antigravity:conv-mig-nodb:1')?.durMs, undefined)
+      assert.ok(!byId.get('antigravity:conv-mig-nodb:1')?.anomalies.includes('超慢'))
+
+      assert.equal(byId.get('antigravity:conv-mig-good:1')?.ttftMs, 1100)
+      assert.equal(byId.get('antigravity:conv-mig-good:1')?.durMs, 15_000)
+
+      const shard = JSON.parse(fs.readFileSync(path.join(cacheDir, 'events-antigravity-v1.json'), 'utf8'))
+      assert.equal(shard.timingSchemaVersion, ANTIGRAVITY_TIMING_SCHEMA_VERSION)
+
+      // Modify the 48h-old DB after migration; subsequent refreshes must NOT rescan historical DBs outside 24h
+      writeAgyStepDb(noDurDbPath, [
+        { idx: 1, startMs: oldTs + 1000, firstMs: oldTs + 2000, endMs: oldTs + 99_999 }
+      ])
+      await w1.request('usage.refresh')
+      const q2 = await w1.request('usage.query', { range: '7d', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(q2.live.rows.find((r) => r.id === 'antigravity:conv-mig-nodur:1')?.durMs, undefined)
+    } finally {
+      await w1.deactivate()
+    }
+
+    // Restart worker -> timingSchemaVersion=2 prevents repeating the full historical migration
+    const w2 = await mountWorker(makeMod(), { host: mockHost() })
+    try {
+      await w2.request('usage.refresh')
+      const q3 = await w2.request('usage.query', { range: '7d', metric: 'tokens', groupBy: 'source', tab: 'source' })
+      assert.equal(q3.live.rows.find((r) => r.id === 'antigravity:conv-mig-nodur:1')?.durMs, undefined)
+      assert.equal(q3.live.rows.find((r) => r.id === 'antigravity:conv-mig-truth:1')?.durMs, 27_200)
+      assert.deepEqual(w2.refusals, [])
+    } finally {
+      await w2.deactivate()
+    }
+  } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true })
   }
 })

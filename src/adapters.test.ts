@@ -3,7 +3,8 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { antigravityAdapter, discoverAntigravityBrainDirs } from './adapters/antigravity.ts'
+import { antigravityAdapter, backfillAntigravityTimings, discoverAntigravityBrainDirs } from './adapters/antigravity.ts'
+import { readAntigravityDb } from './adapters/antigravity-db.ts'
 import { claudeAdapter } from './adapters/claude.ts'
 import { codexAdapter, dedupeCodexSessionFiles } from './adapters/codex.ts'
 import { geminiAdapter } from './adapters/gemini.ts'
@@ -200,7 +201,7 @@ test('antigravityAdapter and geminiAdapter parse tokens, workspace, and error st
   assert.equal(agyEvs[0].branch, '233-refund')
   assert.equal(agyEvs[0].input, 17505)
   assert.equal(agyEvs[0].cached, 19895)
-  assert.equal(agyEvs[0].durMs, 7000)
+  assert.equal(agyEvs[0].durMs, undefined)
   assert.equal(agyEvs[1].status, '429 限流')
 
   const gemDir = path.join(dir, '.gemini', 'tmp', 'city-proj')
@@ -407,6 +408,140 @@ test('antigravityAdapter discovers Orca agy-sessions and orca-sessions, deduplic
     assert.equal(evs[0].ttftMs, 1500)
     assert.equal(evs[0].durMs, 4200)
   } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('antigravityAdapter leaves durMs undefined after 295s user idle gap when DB timing is absent', () => {
+  const dir = makeTmpDir()
+  try {
+    const agyPath = path.join(dir, 'brain', 'conv-idle-295s', '.system_generated', 'logs', 'transcript_full.jsonl')
+    fs.mkdirSync(path.dirname(agyPath), { recursive: true })
+    const lines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T05:10:32.000Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 1000,
+        cache_read_tokens: 2000,
+        output_tokens: 120
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-14T05:10:33.000Z'
+      }),
+      // User waits 295s before the next planner response; DB has not flushed timing yet
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T05:15:27.000Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 1200,
+        cache_read_tokens: 4000,
+        output_tokens: 260
+      })
+    ].join('\n')
+
+    const evs = antigravityAdapter.parseChunk(lines, 0, {
+      filePath: agyPath,
+      homeDir: dir,
+      resolveWorktree: createWorktreeResolver(path.join(dir, 'none.json')),
+      meta: {}
+    })
+    assert.equal(evs.length, 2)
+    assert.equal(evs[0].durMs, undefined)
+    assert.equal(evs[1].durMs, undefined)
+    assert.equal(evs[1].ttftMs, undefined)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readAntigravityDb invalidates cache on WAL append and backfillAntigravityTimings avoids redundant DB opens', async () => {
+  const tmpHome = makeTmpDir()
+  const req = createRequire(import.meta.url)
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+  const convId = 'conv-wal-append-01'
+  const root = path.join(defaultOrcaAppDataDir(tmpHome), 'agy-sessions', 'wal-hash-01')
+  const transcriptPath = path.join(root, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const dbPath = path.join(root, 'conversations', `${convId}.db`)
+  fs.mkdirSync(path.dirname(transcriptPath), { recursive: true })
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA wal_autocheckpoint = 0')
+    db.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)')
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)')
+    const startMs = Date.now() - 60_000
+    // Step 1 initially has only startMs (no firstMs / endMs yet)
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, encodeTimestampField(1, startMs))
+    // Keep connection open so WAL stays uncheckpointed; cool WAL mtime by 3s for deterministic read
+    const cool1 = new Date(Date.now() - 3000)
+    if (fs.existsSync(`${dbPath}-wal`)) fs.utimesSync(`${dbPath}-wal`, cool1, cool1)
+
+    const info1 = readAntigravityDb(transcriptPath, convId)
+    assert.equal(info1.exists, true)
+    assert.equal(info1.timings.get(1)?.durMs, undefined)
+
+    const checked = new Map<string, string>()
+    const ev = {
+      id: `antigravity:${convId}:1`,
+      ts: startMs,
+      source: 'antigravity' as const,
+      model: 'gemini-4-neon',
+      project: 'demo',
+      session: convId.slice(0, 12),
+      input: 1000,
+      cached: 5000,
+      cacheWrite: 0,
+      output: 300,
+      reasoning: 0,
+      status: 'ok' as const
+    }
+
+    // First backfill checks DB, finds no timing yet, records sig
+    const bf1 = await backfillAntigravityTimings({ events: [ev], homeDir: tmpHome, checkedSigByConv: checked })
+    assert.equal(bf1.dbReads, 1)
+    assert.equal(bf1.patches.length, 0)
+
+    // Unchanged DB -> skipped without opening SQLite
+    const bf2 = await backfillAntigravityTimings({ events: [ev], homeDir: tmpHome, checkedSigByConv: checked })
+    assert.equal(bf2.dbReads, 0)
+    assert.equal(bf2.patches.length, 0)
+
+    // Append final timing into WAL without checkpointing main .db
+    const fullMeta = Buffer.concat([
+      encodeTimestampField(1, startMs),
+      encodeTimestampField(6, startMs + 1800),
+      encodeTimestampField(7, startMs + 10_000)
+    ])
+    db.prepare('UPDATE steps SET metadata = ? WHERE idx = 1').run(fullMeta)
+
+    // While WAL is still hot (<1500ms), backfill defers without marking checked
+    const bfHot = await backfillAntigravityTimings({ events: [ev], homeDir: tmpHome, checkedSigByConv: checked })
+    assert.equal(bfHot.dbReads, 0)
+    assert.equal(bfHot.patches.length, 0)
+
+    // Once WAL cools down, cache invalidates via WAL mtime/size and backfill returns exact timing
+    const cool2 = new Date(Date.now() - 2500)
+    if (fs.existsSync(`${dbPath}-wal`)) fs.utimesSync(`${dbPath}-wal`, cool2, cool2)
+
+    const info2 = readAntigravityDb(transcriptPath, convId)
+    assert.equal(info2.timings.get(1)?.ttftMs, 1800)
+    assert.equal(info2.timings.get(1)?.durMs, 10_000)
+
+    const bf3 = await backfillAntigravityTimings({ events: [ev], homeDir: tmpHome, checkedSigByConv: checked })
+    assert.equal(bf3.dbReads, 1)
+    assert.deepEqual(bf3.patches, [{ id: ev.id, ttftMs: 1800, durMs: 10_000 }])
+  } finally {
+    db.close()
     fs.rmSync(tmpHome, { recursive: true, force: true })
   }
 })

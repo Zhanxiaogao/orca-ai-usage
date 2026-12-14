@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
+import { backfillAntigravityTimings } from './adapters/antigravity.ts'
 import { ADAPTERS, ADAPTER_MAP } from './adapters/index.ts'
 import { defaultHomeDir } from './adapters/types.ts'
 import { buildContextAlertTooltip, evaluateContextWater, fmtContextK } from './context-water.ts'
@@ -92,6 +93,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
   const seenRunning = new Set<string>()
   const pendingRescan = new Set<SourceId>()
   const pendingResetCursors = new Set<SourceId>()
+  const agyBackfillChecked = new Map<string, string>()
   let statusSeq = 0
   let lastTodaySig = ''
   let lastAlertSig = ''
@@ -281,7 +283,10 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     .load(orca.storage)
     .then(async () => {
       const res = await syncFromHostSettings()
-      if (res.disabledAny) await store.unloadDisabledSources(new Set(store.config.enabledSources))
+      if (res.disabledAny) {
+        await store.unloadDisabledSources(new Set(store.config.enabledSources))
+        if (!store.config.enabledSources.includes('antigravity')) agyBackfillChecked.clear()
+      }
       if (res.newlyEnabled.length > 0) store.ensureSourcesLoaded(res.newlyEnabled)
     })
     .then(
@@ -327,6 +332,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
         if (!res.changed || stopped) return
         if (res.disabledAny) {
           await store.unloadDisabledSources(new Set(store.config.enabledSources))
+          if (!store.config.enabledSources.includes('antigravity')) agyBackfillChecked.clear()
         }
         await store.saveConfig(orca.storage)
         scheduleRefreshTimer()
@@ -421,9 +427,25 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
           }
           totalChanged += res.changedFiles
         }
+        let backfilled = 0
+        if (!stopped && targetSources.includes('antigravity') && store.config.enabledSources.includes('antigravity')) {
+          const migrateLegacy = store.needsAntigravityTimingMigration()
+          const bf = await backfillAntigravityTimings({
+            events: store.events(),
+            homeDir,
+            migrateLegacyFakeDur: migrateLegacy,
+            checkedSigByConv: agyBackfillChecked
+          })
+          if (bf.patches.length > 0) {
+            backfilled = store.patchAntigravityTimings(bf.patches)
+          }
+          if (migrateLegacy && bf.migrationComplete) {
+            store.markAntigravityTimingMigrated()
+          }
+        }
         if (added > 0) store.pruneOld()
         store.updatedAt = Date.now()
-        if (totalChanged > 0) await store.saveEventsAndCursors()
+        if (totalChanged > 0 || backfilled > 0 || store.hasDirtySources()) await store.saveEventsAndCursors()
         await updateStatusBar()
         if (notifyPanel) safePost(added)
         return { added, updatedAt: store.updatedAt }
@@ -656,6 +678,7 @@ export default function activate(orca: OrcaWorkerApi, opts: WorkerInitOptions = 
     const disabledAny = [...prevEnabled].some((s) => !nextEnabledSet.has(s))
     if (disabledAny) {
       await store.unloadDisabledSources(nextEnabledSet)
+      if (!nextEnabledSet.has('antigravity')) agyBackfillChecked.clear()
     }
     await store.saveConfig(orca.storage)
     scheduleRefreshTimer()

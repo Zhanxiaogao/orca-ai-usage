@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { UsageEvent } from '../protocol.ts'
 import { defaultOrcaAppDataDir } from '../worktree.ts'
-import { readAntigravityDb } from './antigravity-db.ts'
+import { findAntigravityDbFile, readAntigravityDb, readAntigravityDbFile } from './antigravity-db.ts'
 import {
   defaultHomeDir,
   normalizeErrorStatus,
@@ -161,16 +161,12 @@ export const antigravityAdapter: UsageAdapter = {
       const isErr = row.type === 'ERROR_MESSAGE' || row.status === 'ERROR'
       const hasUsage = Boolean(row.model && (row.input_tokens || row.output_tokens || row.cache_read_tokens))
       if (!hasUsage && !isErr) {
-        if (ts) ctx.meta.prevStepTs = ts
         continue
       }
       const rawModel = String(row.model || ctx.meta.reqModel || 'gemini-unknown')
       ctx.meta.reqModel = rawModel
       const model = normalizeModelName(rawModel)
       const wt = ctx.resolveWorktree(ctx.meta.cwd)
-      const fallbackDur = !dbt?.durMs && ctx.meta.prevStepTs && ts > ctx.meta.prevStepTs && ts - ctx.meta.prevStepTs < 300_000
-        ? ts - ctx.meta.prevStepTs
-        : undefined
       out.push({
         id: `antigravity:${convId}:${stepIdx >= 0 ? stepIdx : ts}`,
         ts,
@@ -187,11 +183,137 @@ export const antigravityAdapter: UsageAdapter = {
         output: Math.max(0, Number(row.output_tokens || 0)),
         reasoning: 0,
         ttftMs: dbt?.ttftMs,
-        durMs: dbt?.durMs ?? fallbackDur,
+        durMs: dbt?.durMs,
         status: isErr ? normalizeErrorStatus(row.error || '上游错误') : 'ok'
       })
-      ctx.meta.prevStepTs = ts
     }
     return out
+  }
+}
+
+export const AGY_BACKFILL_WINDOW_MS = 24 * 60 * 60 * 1000
+
+export type AgyTimingPatch = {
+  id: string
+  ttftMs?: number
+  durMs?: number
+  clearDur?: boolean
+}
+
+export function parseAntigravityEventId(id: string): { convId: string; stepIdx: number } | null {
+  const prefix = 'antigravity:'
+  if (!id.startsWith(prefix)) return null
+  const lastColon = id.lastIndexOf(':')
+  if (lastColon <= prefix.length) return null
+  const convId = id.slice(prefix.length, lastColon)
+  const stepRaw = id.slice(lastColon + 1)
+  if (!/^\d+$/.test(stepRaw)) return null
+  const stepIdx = Number(stepRaw)
+  if (!Number.isSafeInteger(stepIdx) || stepIdx < 0 || stepIdx >= 1e9) return null
+  return { convId, stepIdx }
+}
+
+export async function backfillAntigravityTimings(opts: {
+  events: readonly UsageEvent[]
+  homeDir?: string
+  migrateLegacyFakeDur?: boolean
+  checkedSigByConv: Map<string, string>
+  now?: number
+}): Promise<{
+  patches: AgyTimingPatch[]
+  migrationComplete: boolean
+  dbReads: number
+}> {
+  const now = opts.now ?? Date.now()
+  const migrateLegacy = Boolean(opts.migrateLegacyFakeDur)
+  const cutoff = now - AGY_BACKFILL_WINDOW_MS
+  const patches: AgyTimingPatch[] = []
+  const byConv = new Map<string, { ev: UsageEvent; stepIdx: number; legacySuspect: boolean }[]>()
+
+  for (const ev of opts.events) {
+    if (ev.source !== 'antigravity' || ev.status !== 'ok') continue
+    const legacySuspect = migrateLegacy && ev.ttftMs == null && ev.durMs != null
+    const missingTiming = ev.durMs == null || ev.ttftMs == null
+    const inWindow = ev.ts >= cutoff
+    if (!legacySuspect && !(missingTiming && (migrateLegacy || inWindow))) continue
+
+    const parsed = parseAntigravityEventId(ev.id)
+    if (!parsed) {
+      if (legacySuspect) patches.push({ id: ev.id, clearDur: true })
+      continue
+    }
+    let list = byConv.get(parsed.convId)
+    if (!list) {
+      list = []
+      byConv.set(parsed.convId, list)
+    }
+    list.push({ ev, stepIdx: parsed.stepIdx, legacySuspect })
+  }
+
+  for (const key of opts.checkedSigByConv.keys()) {
+    if (!byConv.has(key)) opts.checkedSigByConv.delete(key)
+  }
+
+  if (byConv.size === 0) {
+    return { patches, migrationComplete: migrateLegacy, dbReads: 0 }
+  }
+
+  const brainDirs = discoverAntigravityBrainDirs(opts.homeDir ?? defaultHomeDir())
+  let anyLegacyDeferred = false
+  let dbReads = 0
+  let lastYield = Date.now()
+
+  for (const [convId, items] of byConv) {
+    const hasLegacy = items.some((it) => it.legacySuspect)
+    const found = findAntigravityDbFile(convId, brainDirs, now)
+
+    if (!found) {
+      if (hasLegacy) {
+        for (const it of items) {
+          if (it.legacySuspect) patches.push({ id: it.ev.id, clearDur: true })
+        }
+      }
+      opts.checkedSigByConv.set(convId, 'missing')
+    } else if (found.state.hotWal) {
+      if (hasLegacy) anyLegacyDeferred = true
+    } else if (opts.checkedSigByConv.get(convId) !== found.state.sig) {
+      const dbInfo = readAntigravityDbFile(found.dbPath, now)
+      dbReads++
+      if (dbInfo.hotWal || !dbInfo.sig) {
+        if (hasLegacy) anyLegacyDeferred = true
+      } else {
+        for (const it of items) {
+          const dbt = dbInfo.timings.get(it.stepIdx)
+          if (it.legacySuspect) {
+            if (dbt?.durMs != null && dbt.durMs > 0) {
+              const nextTtft = dbt.ttftMs ?? it.ev.ttftMs
+              if (it.ev.durMs !== dbt.durMs || it.ev.ttftMs !== nextTtft) {
+                patches.push({ id: it.ev.id, ttftMs: nextTtft, durMs: dbt.durMs })
+              }
+            } else {
+              patches.push({ id: it.ev.id, ttftMs: dbt?.ttftMs, clearDur: true })
+            }
+          } else {
+            const nextTtft = it.ev.ttftMs ?? dbt?.ttftMs
+            const nextDur = it.ev.durMs ?? dbt?.durMs
+            if (nextTtft !== it.ev.ttftMs || nextDur !== it.ev.durMs) {
+              patches.push({ id: it.ev.id, ttftMs: nextTtft, durMs: nextDur })
+            }
+          }
+        }
+        opts.checkedSigByConv.set(convId, found.state.sig)
+      }
+    }
+
+    if (Date.now() - lastYield >= 12) {
+      await new Promise<void>((r) => setImmediate(r))
+      lastYield = Date.now()
+    }
+  }
+
+  return {
+    patches,
+    migrationComplete: migrateLegacy && !anyLegacyDeferred,
+    dbReads
   }
 }
