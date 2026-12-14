@@ -79,11 +79,38 @@ export function eventTokens(e: UsageEvent): number {
   return e.input + e.cached + e.cacheWrite + e.output
 }
 
+const MIN_DECODE_WINDOW_MS = 100
+const MAX_PLAUSIBLE_TPS = 10_000
+const HELD_WINDOW_MS = 1000
+const HELD_TTFT_SHARE = 4
+const SHORT_WINDOW_MS = 1000
+const SHORT_WINDOW_MIN_OUTPUT = 100
+const FLOOR_MIN_OUTPUT = 1000
+const FLOOR_MIN_DUR_MS = 1000
+
 export function calcEventSpeed(e: UsageEvent): number | null {
-  if (e.status !== 'ok' || !e.output || !e.durMs || e.durMs <= 0) return null
-  const win = e.ttftMs != null ? e.durMs - e.ttftMs : e.durMs
-  const effMs = win >= 500 ? win : e.durMs
-  return effMs > 0 ? e.output / (effMs / 1000) : null
+  if (e.status !== 'ok' || !(e.output > 0) || !(e.durMs && e.durMs > 0)) return null
+
+  // Pure decode speed (subtracting TTFT), aligned with Magpie DecodeWindow / DecodeOf
+  if (e.ttftMs != null && e.ttftMs > 0) {
+    const win = e.durMs - e.ttftMs
+    if (win >= MIN_DECODE_WINDOW_MS) {
+      const heldBurst = win < HELD_WINDOW_MS && e.ttftMs > HELD_TTFT_SHARE * win
+      const tinySample = win < SHORT_WINDOW_MS && e.output < SHORT_WINDOW_MIN_OUTPUT
+      if (!heldBurst && !tinySample) {
+        const tps = e.output / (win / 1000)
+        if (tps <= MAX_PLAUSIBLE_TPS) return tps
+      }
+    }
+  }
+
+  // Conservative total-duration lower bound, aligned with Magpie Floor
+  if (e.output >= FLOOR_MIN_OUTPUT && e.durMs >= FLOOR_MIN_DUR_MS) {
+    const floorTps = e.output / (e.durMs / 1000)
+    if (floorTps <= MAX_PLAUSIBLE_TPS) return floorTps
+  }
+
+  return null
 }
 
 export function median(values: number[]): number {
@@ -141,11 +168,11 @@ export function computeSpeedStats(list: UsageEvent[]): SpeedStats {
       fails++
       continue
     }
+    if (e.ttftMs != null && e.ttftMs > 0) ttfts.push(e.ttftMs)
+    if (e.durMs != null && e.durMs > 0) durs.push(e.durMs)
     const sp = calcEventSpeed(e)
     if (sp !== null) {
       speeds.push(sp)
-      if (e.ttftMs != null && e.ttftMs > 0) ttfts.push(e.ttftMs)
-      if (e.durMs != null && e.durMs > 0) durs.push(e.durMs)
     }
   }
   return {

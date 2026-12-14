@@ -195,13 +195,19 @@ test('worker scans incremental logs, updates statusBar, persists config, and exp
 
     const lastSb = todayCalls[todayCalls.length - 1]
     assert.ok(lastSb.text && !lastSb.text.includes('今日') && lastSb.text.length <= 64)
-    assert.ok(lastSb.text?.includes('¥') && lastSb.text?.endsWith('· 75 tok/s'))
+    // msg_002 is a single-chunk response (win=0, out=100 < 1000) so it does not drag recentAvg below msg_001's 100 tok/s
+    assert.ok(lastSb.text?.includes('¥') && lastSb.text?.endsWith('· 100 tok/s'))
     assert.ok(lastSb.tooltip && !lastSb.tooltip.includes('\n') && lastSb.tooltip.length <= 256)
     assert.ok(lastSb.tooltip?.includes('in 1.5K · out 300'))
     assert.ok(lastSb.tooltip?.includes('cache 77% · read 5.0K'))
     assert.ok(!lastSb.tooltip?.includes('省') && !lastSb.tooltip?.includes('中位') && !lastSb.tooltip?.includes('首字'))
     assert.ok(lastSb.tooltip?.includes('100 tok/s'))
     assert.ok(lastSb.tooltip?.includes('ctx 1.5k'))
+
+    const qSpeed = await worker.request('usage.query', { range: 'today', metric: 'speed', groupBy: 'source', tab: 'model' })
+    assert.equal(qSpeed.speed.p50Speed, 100)
+    assert.equal(qSpeed.live.rows.find((r) => r.id.includes('msg_001'))?.speed, 100)
+    assert.equal(qSpeed.live.rows.find((r) => r.id.includes('msg_002'))?.speed, null)
 
     // Active Antigravity transcript.jsonl hits warning (420k), then danger after threshold change
     const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'conv-ctx-test', '.system_generated', 'logs')
